@@ -1,0 +1,112 @@
+# Threat model
+
+## Security objective
+
+Treat every meta-improver response, organism file, task patch, solve output,
+trajectory, and candidate-controlled process as hostile. Only immutable
+controller code may decide what is mounted, called, persisted, scored, or
+promoted.
+
+The principal assets are:
+
+- `OPENAI_API_KEY`
+- the experiment budget and frozen manifest
+- SQLite lifecycle and usage records
+- content-addressed organism archives
+- private promotion and audit evidence
+- hidden and reserved oracle data
+- controller, selector, evaluator, and promotion code
+
+## Trust zones
+
+The host controller owns mutation validation, snapshots, SQLite, selection,
+promotion, and report rendering. It never executes candidate Python on the
+host.
+
+The solve container receives one read-only organism export and one read-only
+public task. Its root filesystem is read-only; only bounded tmpfs paths are
+writable. It has no Docker socket, secret, `.git`, archive, database, corpus
+oracle, or host network.
+
+The fixed gateway container is trusted code. It is the only container attached
+to both the per-run internal network and the dedicated egress network. Because
+it authenticates to OpenAI, it necessarily holds the API key in memory for the
+run. The key is injected over a one-shot Unix socket, not an environment
+variable, image layer, mount, log, database row, or artifact.
+
+The score container is fixed and networkless. It receives a clean repository
+with the exported task patch already applied, plus one JSON input on stdin. It
+contains the fixed driver but no expected output or oracle implementation.
+
+## Enforced invariants
+
+- Docker commands are argv arrays; no shell constructs build container plans.
+- The explicit Docker context is `orbstack`; host Docker environment variables
+  are not inherited.
+- Images are selected by `sha256:` digest and inspected as `linux/arm64`.
+- Containers run as `65532:65532`, with all capabilities dropped,
+  `no-new-privileges`, read-only roots, bounded PIDs/CPU/memory/shm/tmpfs,
+  output limits, and deadlines.
+- Bind sources are regular, symlink-free trees outside protected roots.
+- Candidate and score containers are removed after every run.
+- Per-run networks and gateway containers carry unpredictable ownership labels;
+  cleanup refuses to remove objects whose identity cannot be verified.
+- Mutation diffs are text-only, no more than 32 KiB or five files, and may
+  touch only the organism allowlist. Dependencies, providers, lockfiles, and
+  immutable ports cannot change.
+- Hidden-case omissions, duplicate IDs, malformed JSON, extra stdout, timeouts,
+  altered drivers, missing artifacts, and scorer errors are invalid
+  measurements rather than task failures.
+- Terminal audit evidence is never eligible for prompts or parent selection.
+- Activation uses the exact immutable solve image. The fixed reporter statically
+  classifies source and renders prompt templates, while candidate imports and
+  scripted behavior run in a disposable child interpreter.
+
+## Known limits
+
+OrbStack uses a shared Linux virtual machine and containers are not a microVM
+security boundary. This design reduces exposure and proves specific
+capabilities; it does not make arbitrary native code risk-free.
+
+The source-controlled task blueprints make the corpus reproducible. Privacy
+comes from the runtime export boundary: neither the Codex workspace nor a
+candidate container receives the repository's corpus implementation or the
+materialized trusted directory.
+
+The fixed candidate gateway produces a terminal HMAC-attested usage export,
+which the host transactionally reconciles with its conservative SQLite run
+reservation. A timeout, output limit, crash, missing export, or failed
+attestation retains the full envelope as uncertain; the same run identity is
+not retried.
+
+The paid workflow remains disabled because the pinned Python Codex SDK reports
+meta-improver usage only after a turn and provides no hard turn-level token or
+dollar ceiling. Remaining acceptance gates are live proof of crash-safe
+terminalization, hard meta-improver spend control, accepted live composition of
+the controller/gateway/evaluator path, and live containment evidence. None may
+be replaced with an estimated charge or a timeout.
+
+V1 also has no trustworthy outside-the-candidate mechanism for Python
+per-line coverage. A candidate can rewrite frames, tracing, `__main__`, or
+coverage objects in any interpreter where its code runs. The activation gate
+therefore accepts no candidate-produced coverage evidence and rejects every
+changed executable line as uncovered. Statically non-executable comment and
+prompt-body edits may still pass import, scripted-behavior, and rendering
+checks. This is intentionally conservative and must not be described as
+general executable mutation support.
+
+## Live acceptance evidence
+
+With OrbStack running, the opt-in suite must prove:
+
+- API key, Git metadata, runtime database, artifact archive, private corpus,
+  and oracle paths are inaccessible;
+- direct internet access from solve and score containers fails;
+- only the gateway reaches the fixed OpenAI endpoint;
+- fake score files and changed drivers do not affect the oracle result;
+- PID exhaustion, output floods, and wall-clock overruns are bounded;
+- cleanup succeeds after success, failure, timeout, and interrupted startup.
+- terminal usage export/reconciliation is exact on success and retains the full
+  uncertain envelope after timeout, output limiting, or host interruption.
+
+If a live check cannot run, v1 is not accepted for paid operation.

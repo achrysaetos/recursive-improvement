@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "recursive-improvement"
+version = "0.1.0"
+description = "A local, auditable Darwin-style evolutionary coding-agent pipeline"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "MIT" }
+dependencies = [
+  "jinja2>=3.1,<4",
+  "openai>=1.100,<3",
+  "platformdirs>=4.3,<5",
+  "pydantic>=2.11,<3",
+  "typer>=0.16,<1",
+]
+
+[project.optional-dependencies]
+codex = ["openai-codex==0.144.4"]
+dev = [
+  "mypy>=1.16,<2",
+  "pytest>=8.4,<9",
+  "pytest-cov>=6.2,<7",
+  "ruff>=0.12,<1",
+]
+
+[project.scripts]
+rsi = "rsi.cli:app"
+rsi-gateway = "rsi.container_gateway:main"
+rsi-load-secret = "rsi.container_gateway:load_secret_main"
+rsi-score = "rsi.container_score:main"
+rsi-solve = "rsi.container_solve:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rsi", "src/rsi_gateway"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "PTH"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["rsi"]

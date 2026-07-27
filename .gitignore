@@ -1,0 +1,18 @@
+.DS_Store
+.coverage
+.env
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.superpowers/
+.venv/
+__pycache__/
+build/
+dist/
+*.egg-info/
+htmlcov/
+uv-cache/
+
+# Runtime state and private evaluation material never belong in Git.
+.rsi/
+private-corpus/

@@ -26,6 +26,7 @@ __all__ = [
     "CodexImprover",
     "CodexRunRequest",
     "PythonCodexBackend",
+    "TerminalBackendError",
     "TokenUsage",
     "codex_sdk_config_overrides",
     "probe_codex_rollout_budget",
@@ -53,6 +54,14 @@ class CodexRunRequest:
 
     def __post_init__(self) -> None:
         _require_positive_rollout_limit(self.rollout_token_limit)
+
+
+class TerminalBackendError(RuntimeError):
+    """Backend failure after exact terminal usage was received."""
+
+    def __init__(self, message: str, *, usage: TokenUsage) -> None:
+        super().__init__(message)
+        self.usage = usage
 
 
 class CodexBackend(Protocol):
@@ -114,7 +123,12 @@ class CodexImprover:
                 launch_environment=_codex_launch_environment(codex_home),
                 rollout_token_limit=rollout_token_limit,
             )
-            result = self.backend.run(request)
+            try:
+                result = self.backend.run(request)
+            except TerminalBackendError as error:
+                if terminal_usage_handler is not None:
+                    terminal_usage_handler(error.usage)
+                raise
             if terminal_usage_handler is not None:
                 terminal_usage_handler(result.usage)
             proposal = MutationProposal.model_validate_json(result.final_response)
@@ -171,21 +185,23 @@ class PythonCodexBackend:
         finally:
             codex.__exit__(None, None, None)
 
-        if result.final_response is None:
-            raise RuntimeError(
-                "Codex produced no structured response: "
-                f"status={result.status}, error={result.error}"
-            )
         if result.usage is None:
             raise RuntimeError("Codex completed without token usage; spend cannot be settled")
         usage = result.usage.total
+        terminal_usage = TokenUsage(
+            input_tokens=usage.input_tokens,
+            cached_input_tokens=usage.cached_input_tokens,
+            output_tokens=usage.output_tokens,
+        )
+        if result.final_response is None:
+            raise TerminalBackendError(
+                "Codex produced no structured response: "
+                f"status={result.status}, error={result.error}",
+                usage=terminal_usage,
+            )
         return BackendResult(
             final_response=result.final_response,
-            usage=TokenUsage(
-                input_tokens=usage.input_tokens,
-                cached_input_tokens=usage.cached_input_tokens,
-                output_tokens=usage.output_tokens,
-            ),
+            usage=terminal_usage,
         )
 
 

@@ -13,8 +13,14 @@ from types import SimpleNamespace
 import pytest
 from pydantic import AnyHttpUrl
 
+import rsi.codex_improver as codex_improver
 from rsi.budget import BudgetConflict, TokenUsage
-from rsi.codex_improver import BackendResult, CodexImprover, CodexRunRequest
+from rsi.codex_improver import (
+    BackendResult,
+    CodexImprover,
+    CodexRunRequest,
+    PythonCodexBackend,
+)
 from rsi.database import Database
 from rsi.evolution import SpendLimitReached
 from rsi.models import ExperimentSpec, MutationProposal, PricingSnapshot, ResourceLimits
@@ -193,6 +199,66 @@ def test_terminal_usage_settles_before_structured_response_failure(
     improver = _budgeted_improver(ledger=ledger, improver=codex)
 
     with pytest.raises(ValueError):
+        _propose(improver, tmp_path)
+
+    entry = ledger.entry("meta-call")
+    assert entry.status == "settled"
+    assert entry.usage == usage
+    assert entry.actual_usd == Decimal("0.0047")
+
+
+def test_production_adapter_settles_usage_when_final_response_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import openai_codex
+
+    usage = TokenUsage(
+        input_tokens=800,
+        cached_input_tokens=600,
+        output_tokens=500,
+    )
+    sdk_result = SimpleNamespace(
+        final_response=None,
+        usage=SimpleNamespace(total=usage),
+        status="completed",
+        error="structured response missing",
+    )
+
+    class TerminalThread:
+        def run(self, *args: object, **kwargs: object) -> object:
+            return sdk_result
+
+    class TerminalCodex:
+        def __init__(self, config: object) -> None:
+            self.config = config
+
+        def __enter__(self) -> TerminalCodex:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def login_api_key(self, api_key: str) -> None:
+            pass
+
+        def thread_start(self, **kwargs: object) -> TerminalThread:
+            return TerminalThread()
+
+    monkeypatch.setattr(
+        codex_improver,
+        "probe_codex_rollout_budget",
+        lambda _request: True,
+    )
+    monkeypatch.setattr(openai_codex, "Codex", TerminalCodex)
+    ledger, _ = _ledger(tmp_path)
+    codex = CodexImprover(
+        backend=PythonCodexBackend(),
+        homes_root=tmp_path / "homes",
+    )
+    improver = _budgeted_improver(ledger=ledger, improver=codex)
+
+    with pytest.raises(RuntimeError, match="no structured response"):
         _propose(improver, tmp_path)
 
     entry = ledger.entry("meta-call")

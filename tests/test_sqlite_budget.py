@@ -41,6 +41,7 @@ def _database(tmp_path: Path, *, max_usd: str = "0.01") -> tuple[Database, int]:
         candidate_model="candidate-exact",
         meta_reasoning_effort="high",
         candidate_reasoning_effort="medium",
+        meta_rollout_tokens=4_096,
         iterations=1,
         resource_limits=ResourceLimits(),
         pricing=(_pricing(),),
@@ -149,6 +150,60 @@ def test_identical_replay_is_idempotent_and_changed_reuse_conflicts(
             max_input_tokens=101,
             max_output_tokens=200,
         )
+
+
+def test_only_one_sqlite_client_can_claim_a_reserved_call(tmp_path: Path) -> None:
+    database, experiment_id = _database(tmp_path, max_usd="1")
+    _ledger(database, experiment_id).reserve(
+        call_id="meta-call",
+        model="candidate-exact",
+        max_input_tokens=1_000,
+        max_output_tokens=1_000,
+    )
+    clients = (
+        _ledger(Database(database.path), experiment_id),
+        _ledger(Database(database.path), experiment_id),
+    )
+    barrier = Barrier(2)
+
+    def claim(index: int) -> str:
+        barrier.wait()
+        try:
+            clients[index].mark_inflight(call_id="meta-call")
+        except BudgetConflict:
+            return "conflict"
+        return "claimed"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(claim, (0, 1)))
+
+    assert sorted(outcomes) == ["claimed", "conflict"]
+    assert _ledger(database, experiment_id).entry("meta-call").status == "inflight"
+
+
+def test_exact_usage_settles_directly_from_inflight(tmp_path: Path) -> None:
+    database, experiment_id = _database(tmp_path, max_usd="1")
+    ledger = _ledger(database, experiment_id)
+    ledger.reserve(
+        call_id="meta-call",
+        model="candidate-exact",
+        max_input_tokens=1_000,
+        max_output_tokens=1_000,
+    )
+    ledger.mark_inflight(call_id="meta-call")
+
+    settled = ledger.settle(
+        call_id="meta-call",
+        usage=TokenUsage(
+            input_tokens=800,
+            cached_input_tokens=600,
+            output_tokens=500,
+        ),
+    )
+
+    assert settled.status == "settled"
+    assert settled.actual_usd == Decimal("0.0047")
+    assert ledger.entry("meta-call") == settled
 
 
 def test_two_sqlite_clients_cannot_oversubscribe_frozen_budget(tmp_path: Path) -> None:

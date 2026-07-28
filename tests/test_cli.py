@@ -73,6 +73,7 @@ def _spec() -> ExperimentSpec:
         candidate_model="candidate-exact",
         meta_reasoning_effort="high",
         candidate_reasoning_effort="medium",
+        meta_rollout_tokens=4_096,
         iterations=2,
         resource_limits=ResourceLimits(),
         pricing=prices,

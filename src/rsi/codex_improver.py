@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -18,12 +20,15 @@ from rsi.models import MutationProposal, ReasoningEffort
 from rsi.ports import ImprovementOutcome
 
 _ENVIRONMENT_LOCK = threading.Lock()
+_PINNED_CODEX_VERSION = "0.144.4"
 __all__ = [
     "BackendResult",
     "CodexImprover",
     "CodexRunRequest",
     "PythonCodexBackend",
     "TokenUsage",
+    "codex_sdk_config_overrides",
+    "probe_codex_rollout_budget",
     "render_codex_config",
 ]
 
@@ -44,6 +49,10 @@ class CodexRunRequest:
     output_schema: dict[str, object]
     api_key: str
     launch_environment: dict[str, str]
+    rollout_token_limit: int
+
+    def __post_init__(self) -> None:
+        _require_positive_rollout_limit(self.rollout_token_limit)
 
 
 class CodexBackend(Protocol):
@@ -67,9 +76,11 @@ class CodexImprover:
         model: str,
         reasoning_effort: ReasoningEffort,
         api_key: str,
+        rollout_token_limit: int,
     ) -> ImprovementOutcome:
         if not api_key:
             raise ValueError("API key must be supplied by the trusted process")
+        _require_positive_rollout_limit(rollout_token_limit)
         workspace = parent_export.resolve(strict=True)
         if not workspace.is_dir() or workspace.is_symlink():
             raise ValueError("parent_export must be a real directory")
@@ -81,7 +92,10 @@ class CodexImprover:
         ) as temporary_home:
             codex_home = Path(temporary_home)
             (codex_home / "config.toml").write_text(
-                render_codex_config(workspace),
+                render_codex_config(
+                    workspace,
+                    rollout_token_limit=rollout_token_limit,
+                ),
                 encoding="utf-8",
             )
             request = CodexRunRequest(
@@ -97,6 +111,7 @@ class CodexImprover:
                 output_schema=MutationProposal.model_json_schema(),
                 api_key=api_key,
                 launch_environment=_codex_launch_environment(codex_home),
+                rollout_token_limit=rollout_token_limit,
             )
             result = self.backend.run(request)
             proposal = MutationProposal.model_validate_json(result.final_response)
@@ -120,10 +135,15 @@ class PythonCodexBackend:
                 "Install the pinned Codex SDK with `uv sync --extra codex`"
             ) from error
 
+        if not probe_codex_rollout_budget(request):
+            raise RuntimeError(
+                "Pinned Codex rollout-budget configuration was not accepted; "
+                "paid composition is disabled"
+            )
         config = CodexConfig(
             cwd=str(request.workspace),
             env=request.launch_environment,
-            config_overrides=('cli_auth_credentials_store="ephemeral"',),
+            config_overrides=codex_sdk_config_overrides(request.rollout_token_limit),
         )
         effort = CodexReasoningEffort(request.reasoning_effort)
         codex = Codex(config)
@@ -166,9 +186,80 @@ class PythonCodexBackend:
         )
 
 
-def render_codex_config(workspace: Path) -> str:
+def codex_sdk_config_overrides(rollout_token_limit: int) -> tuple[str, ...]:
+    """Return the highest-precedence hard-budget SDK overrides."""
+
+    _require_positive_rollout_limit(rollout_token_limit)
+    return (
+        'cli_auth_credentials_store="ephemeral"',
+        "features.rollout_budget.enabled=true",
+        f"features.rollout_budget.limit_tokens={rollout_token_limit}",
+        "features.rollout_budget.reminder_at_remaining_tokens=[]",
+        "features.rollout_budget.prefill_token_weight=1.0",
+        "features.rollout_budget.sampling_token_weight=1.0",
+    )
+
+
+def probe_codex_rollout_budget(request: CodexRunRequest) -> bool:
+    """Offline release gate for the pinned SDK binary and effective config."""
+
+    try:
+        from codex_cli_bin import bundled_codex_path  # type: ignore[import-untyped]
+
+        if (
+            version("openai-codex") != _PINNED_CODEX_VERSION
+            or version("openai-codex-cli-bin") != _PINNED_CODEX_VERSION
+        ):
+            return False
+        codex_bin = bundled_codex_path()
+        version_probe = subprocess.run(
+            (str(codex_bin), "--version"),
+            cwd=request.workspace,
+            env=request.launch_environment,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+        if (
+            version_probe.returncode != 0
+            or version_probe.stdout.strip() != f"codex-cli {_PINNED_CODEX_VERSION}"
+        ):
+            return False
+        arguments = [str(codex_bin)]
+        for override in codex_sdk_config_overrides(request.rollout_token_limit):
+            arguments.extend(("--config", override))
+        arguments.extend(("features", "list"))
+        config_probe = subprocess.run(
+            arguments,
+            cwd=request.workspace,
+            env=request.launch_environment,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+    except (
+        ImportError,
+        OSError,
+        PackageNotFoundError,
+        subprocess.SubprocessError,
+    ):
+        return False
+    return config_probe.returncode == 0 and any(
+        line.split() == ["rollout_budget", "under", "development", "true"]
+        for line in config_probe.stdout.splitlines()
+    )
+
+
+def render_codex_config(
+    workspace: Path,
+    *,
+    rollout_token_limit: int,
+) -> str:
     """Render the pinned runtime's least-privilege profile as deterministic TOML."""
 
+    _require_positive_rollout_limit(rollout_token_limit)
     root = json.dumps(str(workspace.resolve(strict=True)))
     return f"""\
 cli_auth_credentials_store = "ephemeral"
@@ -176,12 +267,16 @@ default_permissions = "mutation-only"
 approval_policy = "never"
 approvals_reviewer = "user"
 check_for_update_on_startup = false
-analytics = false
-feedback = false
 include_apps_instructions = false
 include_collaboration_mode_instructions = false
 include_environment_context = false
 web_search = "disabled"
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
 
 [shell_environment_policy]
 inherit = "none"
@@ -212,6 +307,13 @@ standalone_web_search = false
 tool_search = false
 web_search = false
 
+[features.rollout_budget]
+enabled = true
+limit_tokens = {rollout_token_limit}
+reminder_at_remaining_tokens = []
+prefill_token_weight = 1.0
+sampling_token_weight = 1.0
+
 [permissions.mutation-only.workspace_roots]
 {root} = true
 
@@ -227,6 +329,13 @@ web_search = false
 [permissions.mutation-only.network]
 enabled = false
 """
+
+
+def _require_positive_rollout_limit(value: int) -> None:
+    if type(value) is not int:
+        raise TypeError("rollout_token_limit must be a strict integer")
+    if value <= 0:
+        raise ValueError("rollout_token_limit must be positive")
 
 
 def _improvement_prompt(

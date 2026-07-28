@@ -125,6 +125,7 @@ class ExperimentSpec(FrozenModel):
     candidate_model: Annotated[str, StringConstraints(min_length=1)]
     meta_reasoning_effort: ReasoningEffort
     candidate_reasoning_effort: ReasoningEffort
+    meta_rollout_tokens: PositiveInt
     iterations: PositiveInt
     resource_limits: ResourceLimits
     pricing: tuple[PricingSnapshot, ...]

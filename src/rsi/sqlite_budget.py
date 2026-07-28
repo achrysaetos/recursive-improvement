@@ -198,8 +198,6 @@ class SqliteBudgetLedger:
                 return entry
             if entry.status == "uncertain":
                 raise BudgetConflict("an uncertain call cannot be settled")
-            if entry.status == "inflight":
-                raise BudgetConflict("an inflight run reservation cannot be settled")
             if entry.status == "rejected":
                 raise BudgetConflict("a rejected call cannot be settled")
             reservation = entry.reservation
@@ -221,7 +219,7 @@ class SqliteBudgetLedger:
                 UPDATE model_calls
                 SET input_tokens = ?, cached_input_tokens = ?, output_tokens = ?,
                     actual_usd = ?, status = 'settled'
-                WHERE id = ? AND status = 'reserved'
+                WHERE id = ? AND status IN ('reserved', 'inflight')
                 """,
                 (
                     usage.input_tokens,
@@ -243,8 +241,6 @@ class SqliteBudgetLedger:
             row = self._row(connection, call_id)
             self._require_same_context(row)
             entry = self._entry_from_row(row)
-            if entry.status == "inflight":
-                return entry
             if entry.status != "reserved":
                 raise BudgetConflict(
                     f"only a reserved call can become inflight, not {entry.status}"

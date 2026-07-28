@@ -60,6 +60,40 @@ def test_resource_limits_reject_non_positive_caps() -> None:
         ResourceLimits(cpus=float("inf"))
 
 
+def test_experiment_requires_positive_frozen_meta_rollout_limit() -> None:
+    base = dict(
+        name="pilot",
+        seed=7,
+        meta_model="candidate-model",
+        candidate_model="candidate-model",
+        meta_reasoning_effort="high",
+        candidate_reasoning_effort="medium",
+        iterations=2,
+        resource_limits=ResourceLimits(),
+        pricing=(pricing(),),
+        task_bundle_digests={
+            "development": "a" * 64,
+            "promotion": "c" * 64,
+            "audit": "e" * 64,
+        },
+        task_ids=TASK_IDS,
+        image_digests={
+            "solve": "sha256:" + "b" * 64,
+            "gateway": "sha256:" + "d" * 64,
+            "score": "sha256:" + "f" * 64,
+        },
+    )
+
+    with pytest.raises(ValidationError):
+        ExperimentSpec(**base)
+    with pytest.raises(ValidationError):
+        ExperimentSpec(**base, meta_rollout_tokens=0)
+
+    spec = ExperimentSpec(**base, meta_rollout_tokens=4_096)
+    with pytest.raises(ValidationError):
+        spec.meta_rollout_tokens = 8_192  # type: ignore[misc]
+
+
 def test_experiment_requires_distinct_explicit_model_pricing() -> None:
     # Catches accepting a model without a matching, frozen price snapshot.
     with pytest.raises(ValidationError, match="pricing"):
@@ -70,6 +104,7 @@ def test_experiment_requires_distinct_explicit_model_pricing() -> None:
             candidate_model="candidate-model",
             meta_reasoning_effort="high",
             candidate_reasoning_effort="medium",
+            meta_rollout_tokens=4_096,
             pricing=(pricing(),),
             iterations=2,
             resource_limits=ResourceLimits(),
@@ -96,6 +131,7 @@ def test_experiment_manifest_hash_is_order_independent_and_budget_sensitive() ->
         candidate_model="candidate-model",
         meta_reasoning_effort="high",
         candidate_reasoning_effort="medium",
+        meta_rollout_tokens=4_096,
         iterations=2,
         resource_limits=ResourceLimits(),
         pricing=(
@@ -240,6 +276,7 @@ def test_experiment_rejects_changed_selection_or_promotion_policy() -> None:
         candidate_model="candidate-model",
         meta_reasoning_effort="high",
         candidate_reasoning_effort="medium",
+        meta_rollout_tokens=4_096,
         iterations=2,
         resource_limits=ResourceLimits(),
         pricing=(
@@ -276,6 +313,7 @@ def test_experiment_requires_the_exact_frozen_8_4_4_task_plan() -> None:
         candidate_model="candidate-model",
         meta_reasoning_effort="high",
         candidate_reasoning_effort="medium",
+        meta_rollout_tokens=4_096,
         iterations=2,
         resource_limits=ResourceLimits(),
         pricing=(

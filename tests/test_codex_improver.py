@@ -5,10 +5,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+import rsi.codex_improver as codex_improver
 from rsi.codex_improver import (
     BackendResult,
     CodexImprover,
     CodexRunRequest,
+    PythonCodexBackend,
     TokenUsage,
     render_codex_config,
 )
@@ -58,7 +60,7 @@ def test_permission_profile_is_networkless_credentialless_and_workspace_scoped(
     workspace = tmp_path / "mutation"
     workspace.mkdir()
 
-    parsed = tomllib.loads(render_codex_config(workspace))
+    parsed = tomllib.loads(render_codex_config(workspace, rollout_token_limit=4_096))
 
     assert parsed["cli_auth_credentials_store"] == "ephemeral"
     assert parsed["default_permissions"] == "mutation-only"
@@ -73,6 +75,105 @@ def test_permission_profile_is_networkless_credentialless_and_workspace_scoped(
     assert parsed["features"]["apps"] is False
     assert parsed["features"]["memories"] is False
     assert parsed["features"]["web_search"] is False
+    assert parsed["features"]["rollout_budget"] == {
+        "enabled": True,
+        "limit_tokens": 4_096,
+        "prefill_token_weight": 1.0,
+        "reminder_at_remaining_tokens": [],
+        "sampling_token_weight": 1.0,
+    }
+
+
+def test_rollout_limit_is_required_and_positive(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    request = {
+        "workspace": workspace,
+        "codex_home": tmp_path / "codex-home",
+        "model": "gpt-exact-snapshot",
+        "reasoning_effort": "high",
+        "prompt": "Improve it.",
+        "output_schema": {"type": "object"},
+        "api_key": "sk-memory-only",
+        "launch_environment": {},
+    }
+
+    with pytest.raises(TypeError):
+        CodexRunRequest(**request)  # type: ignore[arg-type]
+    for invalid in (0, -1):
+        with pytest.raises(ValueError, match="positive"):
+            CodexRunRequest(**request, rollout_token_limit=invalid)  # type: ignore[arg-type]
+
+
+def test_sdk_overrides_are_highest_precedence_and_credentialless() -> None:
+    overrides = codex_improver.codex_sdk_config_overrides(4_096)
+
+    assert overrides == (
+        'cli_auth_credentials_store="ephemeral"',
+        "features.rollout_budget.enabled=true",
+        "features.rollout_budget.limit_tokens=4096",
+        "features.rollout_budget.reminder_at_remaining_tokens=[]",
+        "features.rollout_budget.prefill_token_weight=1.0",
+        "features.rollout_budget.sampling_token_weight=1.0",
+    )
+    assert "API_KEY" not in "\n".join(overrides).upper()
+
+
+def test_pinned_binary_accepts_exact_rollout_config_offline(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(
+        render_codex_config(workspace, rollout_token_limit=4_096),
+        encoding="utf-8",
+    )
+    request = CodexRunRequest(
+        workspace=workspace,
+        codex_home=codex_home,
+        model="gpt-exact-snapshot",
+        reasoning_effort="high",
+        prompt="Improve it.",
+        output_schema={"type": "object"},
+        api_key="sk-memory-only",
+        launch_environment={
+            "CODEX_HOME": str(codex_home),
+            "HOME": str(codex_home),
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+        rollout_token_limit=4_096,
+    )
+
+    assert codex_improver.probe_codex_rollout_budget(request) is True
+
+
+def test_failed_rollout_probe_disables_paid_composition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    request = CodexRunRequest(
+        workspace=workspace,
+        codex_home=codex_home,
+        model="gpt-exact-snapshot",
+        reasoning_effort="high",
+        prompt="Improve it.",
+        output_schema={"type": "object"},
+        api_key="sk-memory-only",
+        launch_environment={},
+        rollout_token_limit=4_096,
+    )
+    monkeypatch.setattr(
+        codex_improver,
+        "probe_codex_rollout_budget",
+        lambda _request: False,
+    )
+
+    with pytest.raises(RuntimeError, match="paid composition is disabled"):
+        PythonCodexBackend().run(request)
 
 
 def test_improver_uses_disposable_home_and_exact_model_settings(tmp_path: Path) -> None:
@@ -91,6 +192,7 @@ def test_improver_uses_disposable_home_and_exact_model_settings(tmp_path: Path) 
         model="gpt-exact-snapshot",
         reasoning_effort="high",
         api_key="sk-test-never-persist",
+        rollout_token_limit=4_096,
     )
 
     assert result.proposal.parent_id == 9
@@ -98,6 +200,7 @@ def test_improver_uses_disposable_home_and_exact_model_settings(tmp_path: Path) 
     assert backend.request is not None
     assert backend.request.model == "gpt-exact-snapshot"
     assert backend.request.reasoning_effort == "high"
+    assert backend.request.rollout_token_limit == 4_096
     assert backend.request.api_key == "sk-test-never-persist"
     assert backend.request.launch_environment["TMPDIR"].startswith(str(backend.request.codex_home))
     assert backend.home_existed_during_call
@@ -122,6 +225,7 @@ def test_improver_rejects_nonconforming_structured_output(tmp_path: Path) -> Non
             model="gpt-exact-snapshot",
             reasoning_effort="high",
             api_key="sk-test",
+            rollout_token_limit=4_096,
         )
 
 
@@ -150,4 +254,5 @@ def test_improver_rejects_symlinks_and_forbidden_parent_export_files(
                 model="gpt-exact-snapshot",
                 reasoning_effort="high",
                 api_key="sk-test",
+                rollout_token_limit=4_096,
             )

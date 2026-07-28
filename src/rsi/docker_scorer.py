@@ -102,6 +102,8 @@ class DockerScoreRunner(ProcessRunner):
             ownership_nonce=ownership_nonce,
         )
         result = self.executor.execute_score(spec)
+        if result.cleanup_errors:
+            raise UnsafeScoreInvocation("Docker score cleanup failed")
         if _sha256_file(driver) != self.trusted_driver_digest:
             raise UnsafeScoreInvocation("driver changed during score execution")
         if result.timed_out or result.status == "timed_out":

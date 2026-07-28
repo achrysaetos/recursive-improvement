@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -10,6 +11,10 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 _MAX_PATCH_BYTES = 32 * 1024
+_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(?P<old_start>[0-9]+)(?:,(?P<old_count>[0-9]+))? "
+    r"\+(?P<new_start>[0-9]+)(?:,(?P<new_count>[0-9]+))? @@(?: .*)?$"
+)
 _UNSUPPORTED_PREFIXES = (
     "Binary files ",
     "GIT binary patch",
@@ -117,53 +122,154 @@ def _validated_patch(patch: str) -> bytes:
         return encoded
     if "\x00" in patch or "\r" in patch:
         raise TaskPatchError("patch contains unsafe control characters")
+    if not patch.endswith("\n"):
+        raise TaskPatchError("patch must end at a complete line")
 
-    diff_count = 0
-    current_old: str | None = None
-    current_new: str | None = None
-    saw_old_header = False
-    saw_new_header = False
-    for line in patch.splitlines():
-        if line.startswith(_UNSUPPORTED_PREFIXES):
-            raise TaskPatchError(
-                "patch contains unsupported binary, mode, rename, or copy metadata"
-            )
-        if line.startswith("new file mode ") and line != "new file mode 100644":
-            raise TaskPatchError("patch contains unsupported file mode metadata")
-        if line.startswith("deleted file mode ") and line != "deleted file mode 100644":
-            raise TaskPatchError("patch contains unsupported file mode metadata")
-        if line.startswith("diff --git "):
-            if diff_count and not (saw_old_header and saw_new_header):
-                raise TaskPatchError("patch file section is missing path headers")
-            parts = line.split(" ")
-            if len(parts) != 4:
-                raise TaskPatchError("patch path header is malformed")
-            current_old = _validated_diff_path(parts[2], prefix="a/")
-            current_new = _validated_diff_path(parts[3], prefix="b/")
-            if current_old != current_new:
-                raise TaskPatchError("patch path headers describe a rename")
-            diff_count += 1
-            saw_old_header = False
-            saw_new_header = False
-        elif line.startswith("--- "):
-            if current_old is None or saw_old_header:
-                raise TaskPatchError("patch old path header is misplaced")
-            value = line[4:]
-            if value != "/dev/null" and _validated_diff_path(value, prefix="a/") != current_old:
-                raise TaskPatchError("patch old path does not match its diff header")
-            saw_old_header = True
-        elif line.startswith("+++ "):
-            if current_new is None or not saw_old_header or saw_new_header:
-                raise TaskPatchError("patch new path header is misplaced")
-            value = line[4:]
-            if value != "/dev/null" and _validated_diff_path(value, prefix="b/") != current_new:
-                raise TaskPatchError("patch new path does not match its diff header")
-            saw_new_header = True
-    if diff_count == 0:
+    lines = patch.splitlines()
+    index = 0
+    section_count = 0
+    while index < len(lines):
+        line = lines[index]
+        if not line.startswith("diff --git "):
+            raise TaskPatchError("patch contains content outside a diff section")
+        current_path = _parse_diff_header(line)
+        section_count += 1
+        index += 1
+
+        metadata: str | None = None
+        if index < len(lines) and lines[index] in {
+            "new file mode 100644",
+            "deleted file mode 100644",
+        }:
+            metadata = lines[index]
+            index += 1
+        elif index < len(lines):
+            _reject_unsupported_metadata(lines[index])
+
+        old_header, index = _consume_path_header(
+            lines,
+            index,
+            marker="--- ",
+        )
+        new_header, index = _consume_path_header(
+            lines,
+            index,
+            marker="+++ ",
+        )
+        _validate_section_paths(
+            current_path=current_path,
+            old_header=old_header,
+            new_header=new_header,
+            metadata=metadata,
+        )
+
+        hunk_count = 0
+        while index < len(lines) and not lines[index].startswith("diff --git "):
+            index = _consume_hunk(lines, index)
+            hunk_count += 1
+        if hunk_count == 0:
+            raise TaskPatchError("patch file section contains no hunks")
+    if section_count == 0:  # pragma: no cover - nonempty patch enters loop
         raise TaskPatchError("patch contains no diff sections")
-    if not (saw_old_header and saw_new_header):
-        raise TaskPatchError("patch file section is missing path headers")
     return encoded
+
+
+def _parse_diff_header(line: str) -> str:
+    parts = line.split(" ")
+    if len(parts) != 4:
+        raise TaskPatchError("patch path header is malformed")
+    old_path = _validated_diff_path(parts[2], prefix="a/")
+    new_path = _validated_diff_path(parts[3], prefix="b/")
+    if old_path != new_path:
+        raise TaskPatchError("patch path headers describe a rename")
+    return old_path
+
+
+def _reject_unsupported_metadata(line: str) -> None:
+    if (
+        line.startswith(_UNSUPPORTED_PREFIXES)
+        or line.startswith("new file mode ")
+        or line.startswith("deleted file mode ")
+    ):
+        raise TaskPatchError("patch contains unsupported binary, mode, rename, or copy metadata")
+
+
+def _consume_path_header(
+    lines: list[str],
+    index: int,
+    *,
+    marker: str,
+) -> tuple[str, int]:
+    if index >= len(lines) or not lines[index].startswith(marker):
+        raise TaskPatchError("patch file section is missing path headers")
+    value = lines[index][len(marker) :]
+    if not value:
+        raise TaskPatchError("patch path header is malformed")
+    return value, index + 1
+
+
+def _validate_section_paths(
+    *,
+    current_path: str,
+    old_header: str,
+    new_header: str,
+    metadata: str | None,
+) -> None:
+    expected_old = f"a/{current_path}"
+    expected_new = f"b/{current_path}"
+    if metadata == "new file mode 100644":
+        valid = old_header == "/dev/null" and new_header == expected_new
+    elif metadata == "deleted file mode 100644":
+        valid = old_header == expected_old and new_header == "/dev/null"
+    else:
+        valid = old_header == expected_old and new_header == expected_new
+    if not valid:
+        raise TaskPatchError("patch path headers do not match the file operation")
+
+
+def _consume_hunk(lines: list[str], index: int) -> int:
+    match = _HUNK_HEADER_RE.fullmatch(lines[index])
+    if match is None:
+        _reject_unsupported_metadata(lines[index])
+        raise TaskPatchError("patch contains an unrecognized line outside a hunk")
+    old_start = int(match["old_start"])
+    new_start = int(match["new_start"])
+    old_count = 1 if match["old_count"] is None else int(match["old_count"])
+    new_count = 1 if match["new_count"] is None else int(match["new_count"])
+    if (
+        (old_count == 0) != (old_start == 0)
+        or (new_count == 0) != (new_start == 0)
+        or old_count + new_count == 0
+    ):
+        raise TaskPatchError("patch hunk range is invalid")
+
+    index += 1
+    old_seen = 0
+    new_seen = 0
+    previous_was_data = False
+    while (
+        index < len(lines)
+        and not lines[index].startswith("@@ ")
+        and not lines[index].startswith("diff --git ")
+    ):
+        line = lines[index]
+        if line == "\\ No newline at end of file":
+            if not previous_was_data:
+                raise TaskPatchError("patch no-newline marker is misplaced")
+            previous_was_data = False
+            index += 1
+            continue
+        if not line or line[0] not in {" ", "+", "-"}:
+            raise TaskPatchError("patch hunk contains an unrecognized line")
+        if line[0] in {" ", "-"}:
+            old_seen += 1
+        if line[0] in {" ", "+"}:
+            new_seen += 1
+        previous_was_data = True
+        index += 1
+    if old_seen != old_count or new_seen != new_count:
+        raise TaskPatchError("patch hunk line counts do not match its header")
+    return index
 
 
 def _validated_diff_path(value: str, *, prefix: str) -> str:

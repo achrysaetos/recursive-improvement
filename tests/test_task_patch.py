@@ -176,3 +176,100 @@ def test_failed_git_apply_is_atomic(tmp_path: Path) -> None:
 
     assert not destination.exists()
     assert (baseline / "README.md").read_text(encoding="utf-8") == "baseline\n"
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        (
+            "protocol chatter\n"
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1 +1 @@\n"
+            "-baseline\n"
+            "+changed\n"
+        ),
+        (
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1 +1 @@\n"
+            "-baseline\n"
+            "+changed\n"
+            "trailer ignored by git apply\n"
+        ),
+        (
+            "diff --git a/README.md b/README.md\n"
+            "unexpected metadata\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1 +1 @@\n"
+            "-baseline\n"
+            "+changed\n"
+        ),
+        ("diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\nnot a hunk\n"),
+        (
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1,2 +1 @@\n"
+            "-baseline\n"
+            "+changed\n"
+        ),
+        (
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1 +1 @@\n"
+            "baseline\n"
+        ),
+        (
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1 +1 @@\n"
+            "\\ No newline at end of file\n"
+        ),
+        (
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1 +1 @@\n"
+            "-baseline\n"
+            "+changed"
+        ),
+    ],
+)
+def test_rejects_every_unrecognized_or_incomplete_diff_line_atomically(
+    tmp_path: Path,
+    patch: str,
+) -> None:
+    baseline = _baseline(tmp_path)
+    destination = tmp_path / "patched"
+
+    with pytest.raises(TaskPatchError, match="patch"):
+        apply_task_patch(baseline, patch, destination)
+
+    assert not destination.exists()
+    assert (baseline / "README.md").read_text(encoding="utf-8") == "baseline\n"
+
+
+def test_accepts_exporter_no_newline_markers(tmp_path: Path) -> None:
+    baseline = _baseline(tmp_path)
+    (baseline / "README.md").write_text("baseline", encoding="utf-8")
+    destination = tmp_path / "patched"
+    patch = (
+        "diff --git a/README.md b/README.md\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1 +1 @@\n"
+        "-baseline\n"
+        "\\ No newline at end of file\n"
+        "+changed\n"
+        "\\ No newline at end of file\n"
+    )
+
+    apply_task_patch(baseline, patch, destination)
+
+    assert (destination / "README.md").read_text(encoding="utf-8") == "changed"

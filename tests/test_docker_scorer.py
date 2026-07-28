@@ -134,6 +134,7 @@ def _result(
     stderr: str = "",
     timed_out: bool = False,
     output_limited: bool = False,
+    cleanup_errors: tuple[str, ...] = (),
 ) -> DockerExecutionResult:
     return DockerExecutionResult(
         status=status,  # type: ignore[arg-type]
@@ -143,6 +144,7 @@ def _result(
         wall_seconds=0.25,
         timed_out=timed_out,
         output_limited=output_limited,
+        cleanup_errors=cleanup_errors,
     )
 
 
@@ -169,6 +171,16 @@ def test_maps_evaluator_invocation_to_one_offline_score_spec(tmp_path: Path) -> 
             ownership_nonce="a" * 32,
         )
     ]
+
+
+def test_rejects_cleanup_residue_before_returning_scorer_output(tmp_path: Path) -> None:
+    checkout = _checkout(tmp_path)
+    driver = _driver(tmp_path)
+    executor = FakeScoreExecutor([_result(cleanup_errors=("score residue",))])
+    runner = _runner(tmp_path, executor, checkout=checkout)
+
+    with pytest.raises(UnsafeScoreInvocation, match="cleanup"):
+        runner.run(_invocation(checkout=checkout, driver=driver))
 
 
 def test_allocates_a_distinct_container_identity_for_every_case(tmp_path: Path) -> None:

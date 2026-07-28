@@ -93,6 +93,7 @@ class RuntimeFixture:
     runtime: ProductionEvolutionRuntime
     database: Database
     experiment_id: int
+    mutation_id: int
     task: MaterializedTask
     source_repository: FakeSourceRepository
     improver: FakeImprover
@@ -182,6 +183,7 @@ class FakeExecutor:
         self.usage_objects: list[object] = []
         self.fail_usage = False
         self.invalid_score = False
+        self.score_cleanup_error = False
 
     def execute_candidate(
         self,
@@ -199,6 +201,14 @@ class FakeExecutor:
 
     def execute_score(self, spec: ScoreRunSpec) -> DockerExecutionResult:
         self.score_specs.append(spec)
+        if self.score_cleanup_error:
+            request = json.loads(spec.case_input)
+            blueprint = get_blueprint("csv_fields")
+            response = {"id": request["id"], "output": blueprint.oracle(request["input"])}
+            return _result(
+                stdout=json.dumps(response, sort_keys=True, separators=(",", ":")) + "\n",
+                cleanup_errors=("score residue",),
+            )
         if self.invalid_score:
             return _result(stdout="debug output\n")
         request = json.loads(spec.case_input)
@@ -260,6 +270,13 @@ def _runtime_fixture(tmp_path: Path) -> RuntimeFixture:
     database.transition_organism(organism_id, "validated", reason="baseline")
     database.transition_organism(organism_id, "screened", reason="baseline")
     database.transition_organism(organism_id, "archived", reason="baseline")
+    mutation = database.create_or_get_mutation(
+        experiment_id=experiment_id,
+        parent_id=organism_id,
+        iteration=0,
+        idempotency_key=f"experiment:{experiment_id}:iteration:0",
+        selection_json="{}",
+    )
 
     source_repository = FakeSourceRepository(source_scratch, digest=source_digest)
     improver = FakeImprover()
@@ -287,6 +304,7 @@ def _runtime_fixture(tmp_path: Path) -> RuntimeFixture:
         runtime=runtime,
         database=database,
         experiment_id=experiment_id,
+        mutation_id=mutation.id,
         task=task,
         source_repository=source_repository,
         improver=improver,
@@ -299,12 +317,74 @@ def _runtime_fixture(tmp_path: Path) -> RuntimeFixture:
     )
 
 
+def _construct_runtime(
+    fixture: RuntimeFixture,
+    *,
+    scratch_root: Path,
+    artifact_store: FilesystemArtifactStore | None = None,
+) -> ProductionEvolutionRuntime:
+    return ProductionEvolutionRuntime(
+        database=fixture.database,
+        experiment_id=fixture.experiment_id,
+        spec=fixture.spec,
+        max_usd=Decimal("5"),
+        manifest_hash=fixture.manifest_hash,
+        source_repository=fixture.source_repository,  # type: ignore[arg-type]
+        improver=fixture.improver,  # type: ignore[arg-type]
+        executor=fixture.executor,  # type: ignore[arg-type]
+        artifact_store=artifact_store or fixture.store,
+        corpus_root=fixture.task.candidate_root.parents[1],
+        scratch_root=scratch_root,
+        protected_roots=fixture.protected_roots,
+        openai_api_key=_API_KEY,
+        clock=lambda: _NOW,
+        token_hex=lambda size: "a" * (size * 2) if size == 32 else "b" * (size * 2),
+    )
+
+
+@pytest.mark.parametrize("root_name", ["project", "runtime", "corpus", "artifact"])
+@pytest.mark.parametrize("relation", ["equal", "inside", "containing"])
+def test_constructor_rejects_scratch_equal_inside_or_containing_every_protected_root(
+    tmp_path: Path,
+    root_name: str,
+    relation: str,
+) -> None:
+    fixture = _runtime_fixture(tmp_path)
+    artifact_store: FilesystemArtifactStore | None = None
+    roots = {
+        "project": fixture.protected_roots[0],
+        "runtime": fixture.protected_roots[1],
+        "corpus": fixture.protected_roots[2],
+        "artifact": fixture.protected_roots[3],
+    }
+    selected = roots[root_name]
+    if root_name == "artifact":
+        artifact_container = tmp_path / "external-artifact-container"
+        selected = artifact_container / "store"
+        selected.mkdir(parents=True)
+        artifact_store = FilesystemArtifactStore(selected)
+    if relation == "equal":
+        scratch = selected
+    elif relation == "inside":
+        scratch = selected / "nested-scratch"
+        scratch.mkdir()
+    else:
+        scratch = selected.parent
+
+    with pytest.raises(ValueError, match="scratch root"):
+        _construct_runtime(
+            fixture,
+            scratch_root=scratch,
+            artifact_store=artifact_store,
+        )
+
+
 def test_propose_exports_only_disposable_parent_and_development_lineage_summaries(
     tmp_path: Path,
 ) -> None:
     fixture = _runtime_fixture(tmp_path)
     request = ProposalRequest(
-        mutation_id=19,
+        mutation_id=fixture.mutation_id,
         experiment_id=fixture.experiment_id,
         parent_id=1,
         idempotency_key=f"experiment:{fixture.experiment_id}:iteration:0",
@@ -331,6 +411,42 @@ def test_propose_exports_only_disposable_parent_and_development_lineage_summarie
     assert _API_KEY not in summaries
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("mutation_id", 999_999),
+        ("experiment_id", 999_999),
+        ("parent_id", 999_999),
+        ("idempotency_key", "forged-not-persisted"),
+    ],
+)
+def test_propose_rejects_every_durable_mutation_identity_mismatch_before_paid_boundary(
+    tmp_path: Path,
+    field: str,
+    value: int | str,
+) -> None:
+    fixture = _runtime_fixture(tmp_path)
+    values: dict[str, int | str] = {
+        "mutation_id": fixture.mutation_id,
+        "experiment_id": fixture.experiment_id,
+        "parent_id": 1,
+        "idempotency_key": f"experiment:{fixture.experiment_id}:iteration:0",
+    }
+    values[field] = value
+    request = ProposalRequest(
+        mutation_id=int(values["mutation_id"]),
+        experiment_id=int(values["experiment_id"]),
+        parent_id=int(values["parent_id"]),
+        idempotency_key=str(values["idempotency_key"]),
+    )
+
+    with pytest.raises(IntegrityFailure, match="mutation"):
+        fixture.runtime.propose(request)
+
+    assert fixture.source_repository.parent_exports == []
+    assert fixture.improver.calls == []
+
+
 def test_prepare_delegates_validation_activation_and_returns_artifact_provenance(
     tmp_path: Path,
 ) -> None:
@@ -347,7 +463,7 @@ def test_prepare_delegates_validation_activation_and_returns_artifact_provenance
 
 
 @pytest.mark.parametrize("case_set", ["hidden", "reserved"])
-def test_evaluate_uses_exact_frozen_solve_spec_clean_score_copy_and_byte_evidence(
+def test_evaluate_records_candidate_solve_wall_time_only_and_uses_clean_score_copy(
     tmp_path: Path,
     case_set: str,
 ) -> None:
@@ -371,7 +487,7 @@ def test_evaluate_uses_exact_frozen_solve_spec_clean_score_copy_and_byte_evidenc
         invalid_runs=0,
         task_passes={"csv_fields": True},
         usd_cost=Decimal("0"),
-        wall_seconds=1.25 + sum(spec.limits.wall_seconds * 0 for spec in []),
+        wall_seconds=1.25,
     )
     candidate = fixture.executor.candidate_specs[0]
     assert candidate.run_id == "eval-41"
@@ -464,6 +580,29 @@ def test_evaluate_maps_boundary_failures_to_integrity_and_removes_all_exports(
         fixture.runtime.evaluate(
             EvaluationRequest(
                 evaluation_id=7,
+                organism_id=1,
+                source_hash="e" * 64,
+                task_id="csv_fields",
+                split="development",
+                repetition=0,
+                purpose="development",
+                case_set="hidden",
+            )
+        )
+
+    assert list(fixture.scratch.iterdir()) == []
+
+
+def test_evaluate_rejects_score_cleanup_residue_and_removes_all_exports(
+    tmp_path: Path,
+) -> None:
+    fixture = _runtime_fixture(tmp_path)
+    fixture.executor.score_cleanup_error = True
+
+    with pytest.raises(IntegrityFailure):
+        fixture.runtime.evaluate(
+            EvaluationRequest(
+                evaluation_id=8,
                 organism_id=1,
                 source_hash="e" * 64,
                 task_id="csv_fields",

@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,31 @@ def test_put_bytes_rejects_symlink_at_content_address(tmp_path: Path) -> None:
 
     with pytest.raises(UnsafeSnapshotError, match="symlink"):
         store.put_bytes(b"trusted evidence\n", suffix=".json")
+
+
+@pytest.mark.parametrize("symlink_level", ["root", "sha256", "prefix"])
+def test_put_bytes_rejects_symlinked_content_address_ancestor_without_redirecting(
+    tmp_path: Path,
+    symlink_level: str,
+) -> None:
+    data = b"trusted evidence\n"
+    digest = hashlib.sha256(data).hexdigest()
+    root = tmp_path / "artifacts"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if symlink_level == "root":
+        root.symlink_to(outside, target_is_directory=True)
+    elif symlink_level == "sha256":
+        root.mkdir()
+        (root / "sha256").symlink_to(outside, target_is_directory=True)
+    else:
+        (root / "sha256").mkdir(parents=True)
+        (root / "sha256" / digest[:2]).symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(UnsafeSnapshotError, match="symlink"):
+        FilesystemArtifactStore(root).put_bytes(data, suffix=".json")
+
+    assert list(outside.iterdir()) == []
 
 
 @pytest.mark.parametrize("suffix", ["json", "../evidence", ".tar/json", ".", ".JSON"])

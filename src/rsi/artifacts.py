@@ -7,6 +7,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
 from dataclasses import dataclass
@@ -60,8 +61,10 @@ class FilesystemArtifactStore:
         if re.fullmatch(r"\.[a-z0-9]+", suffix) is None:
             raise ValueError("artifact suffix must be one lowercase extension")
         digest = hashlib.sha256(data).hexdigest()
-        destination = self.root / "sha256" / digest[:2] / f"{digest}{suffix}"
-        destination.parent.mkdir(parents=True, exist_ok=True)
+        root = _canonical_storage_root(self.root)
+        sha_root = _ensure_storage_directory(root / "sha256", within=root)
+        prefix_root = _ensure_storage_directory(sha_root / digest[:2], within=root)
+        destination = prefix_root / f"{digest}{suffix}"
         if destination.is_symlink():
             raise UnsafeSnapshotError("stored artifact is a symlink")
         if destination.exists():
@@ -180,3 +183,47 @@ class FilesystemArtifactStore:
                 else:
                     raise UnsafeSnapshotError(f"unsupported file type: {relative}")
         return buffer.getvalue()
+
+
+def _canonical_storage_root(path: Path) -> Path:
+    root = path.expanduser().absolute()
+    try:
+        parent = root.parent.resolve(strict=True)
+    except OSError as error:
+        raise UnsafeSnapshotError("artifact root parent is not canonical") from error
+    if parent != root.parent:
+        raise UnsafeSnapshotError("artifact root ancestor is a symlink")
+    if root.is_symlink():
+        raise UnsafeSnapshotError("artifact root is a symlink")
+    try:
+        root.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    except OSError as error:
+        raise UnsafeSnapshotError("artifact root could not be created") from error
+    return _ensure_storage_directory(root, within=root)
+
+
+def _ensure_storage_directory(path: Path, *, within: Path) -> Path:
+    if path.is_symlink():
+        raise UnsafeSnapshotError("artifact content-address ancestor is a symlink")
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    except OSError as error:
+        raise UnsafeSnapshotError(
+            "artifact content-address directory could not be created"
+        ) from error
+    try:
+        metadata = path.lstat()
+        resolved = path.resolve(strict=True)
+    except OSError as error:
+        raise UnsafeSnapshotError("artifact content-address directory is unsafe") from error
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or resolved != path
+        or (path != within and not path.is_relative_to(within))
+    ):
+        raise UnsafeSnapshotError("artifact content-address directory escapes through a symlink")
+    return path

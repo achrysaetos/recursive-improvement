@@ -117,11 +117,16 @@ class ProductionEvolutionRuntime:
         self._artifact_store = artifact_store
         self._corpus_root = _canonical_directory(corpus_root, label="corpus root")
         self._scratch_root = _canonical_directory(scratch_root, label="scratch root")
-        self._protected_roots = tuple(
+        declared_protected_roots = tuple(
             _canonical_directory(root, label="protected root") for root in protected_roots
         )
-        if not self._protected_roots:
+        if not declared_protected_roots:
             raise ValueError("protected roots must not be empty")
+        artifact_root = _canonical_directory(
+            artifact_store.root,
+            label="artifact store root",
+        )
+        self._protected_roots = tuple(dict.fromkeys((*declared_protected_roots, artifact_root)))
         if any(_paths_overlap(self._scratch_root, root) for root in self._protected_roots):
             raise ValueError("scratch root must be outside every protected root")
         if not any(
@@ -134,8 +139,18 @@ class ProductionEvolutionRuntime:
         self._token_hex = token_hex
 
     def propose(self, request: ProposalRequest) -> MutationProposal:
-        if request.experiment_id != self._experiment_id:
-            raise IntegrityFailure("proposal request belongs to another experiment")
+        mutation = self._database.mutation_by_key(request.idempotency_key)
+        if (
+            mutation is None
+            or mutation.id != request.mutation_id
+            or mutation.experiment_id != self._experiment_id
+            or mutation.experiment_id != request.experiment_id
+            or mutation.parent_id != request.parent_id
+            or mutation.idempotency_key != request.idempotency_key
+            or mutation.stage != "proposing"
+            or mutation.status != "active"
+        ):
+            raise IntegrityFailure("proposal mutation identity does not match active durable state")
         parent_digest = self._database.organism_source_hash(request.parent_id)
         try:
             with self._source_repository.parent_export(parent_digest) as parent_export:

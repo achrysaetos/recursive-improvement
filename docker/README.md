@@ -1,5 +1,21 @@
 # Reproducible arm64 runtime images
 
+Start OrbStack manually and create the dedicated gateway egress network before
+building or running containers:
+
+```sh
+docker context use orbstack
+docker --context orbstack network create \
+  --driver bridge \
+  --label rsi.managed=true \
+  --label rsi.role=egress \
+  rsi-egress
+docker --context orbstack network inspect rsi-egress
+```
+
+If `rsi-egress` already exists, inspect it instead of replacing it. It must be a
+non-internal bridge with no unexpected attached containers.
+
 These three build contexts intentionally have no base-image default. Supply a
 Python 3.12 Linux/arm64 reference with an immutable registry digest:
 
@@ -44,3 +60,39 @@ The score image is intentionally built without the `rsi` package. It reads one
 JSON request from standard input and contains only the fixed driver needed to
 invoke `challenge.solution.solve`; expected outputs and oracle code remain in
 the trusted evaluator process.
+
+Run the strong image/daemon probe through the canonical experiment spec:
+
+```sh
+OPENAI_API_KEY=diagnostic-presence-only uv run rsi doctor \
+  --spec /absolute/path/experiment.json \
+  --data-root /absolute/trusted/rsi-data
+```
+
+Then run the real no-API containment plans with the exact IDs reported above:
+
+```sh
+export RSI_LIVE_SOLVE_IMAGE='sha256:<64 lowercase hex digits>'
+export RSI_LIVE_GATEWAY_IMAGE='sha256:<64 lowercase hex digits>'
+export RSI_LIVE_SCORE_IMAGE='sha256:<64 lowercase hex digits>'
+export RSI_LIVE_EGRESS_NETWORK='rsi-egress'
+RSI_RUN_LIVE_DOCKER=1 \
+  uv run pytest -m live_docker tests/live -q
+```
+
+The suite deliberately supplies a sentinel credential and a custom organism
+that never queries its model port. It exercises the real solve/gateway and
+offline score plans, including exact inspections and ownership-verified
+cleanup, without making an OpenAI request. It verifies secret, `.git`, SQLite,
+archive, private-corpus, oracle, Docker-socket, and internet denial; PID,
+output, and wall limits; fixed-driver resistance to checkout tampering; empty
+structured usage export; uncertain usage after limits; and absence of owned
+containers and per-run networks after completion.
+
+Inspect cleanup without deleting objects:
+
+```sh
+docker --context orbstack ps -a --filter label=rsi.managed=true
+docker --context orbstack network ls --filter label=rsi.managed=true
+docker --context orbstack network inspect rsi-egress
+```

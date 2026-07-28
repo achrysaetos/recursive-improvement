@@ -39,6 +39,9 @@ packages = ["src/rsi", "src/rsi_gateway"]
 [tool.pytest.ini_options]
 addopts = "-ra --strict-markers"
 testpaths = ["tests"]
+markers = [
+  "live_docker: opt-in OrbStack containment tests using operator-pinned local images",
+]
 
 [tool.ruff]
 line-length = 100

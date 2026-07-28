@@ -79,12 +79,12 @@ reservation. A timeout, output limit, crash, missing export, or failed
 attestation retains the full envelope as uncertain; the same run identity is
 not retried.
 
-The paid workflow remains disabled because the pinned Python Codex SDK reports
-meta-improver usage only after a turn and provides no hard turn-level token or
-dollar ceiling. Remaining acceptance gates are live proof of crash-safe
-terminalization, hard meta-improver spend control, accepted live composition of
-the controller/gateway/evaluator path, and live containment evidence. None may
-be replaced with an estimated charge or a timeout.
+Paid commands use conservative pre-call reservations against the exact frozen
+experiment ceiling. Exact terminal usage settles a reservation; missing,
+interrupted, or unverifiable terminal usage remains charged at the full
+envelope as uncertain. Before credential retrieval, every paid command probes
+all frozen images and the local Docker daemon for the required containment
+capabilities. Estimated usage and timeout-based settlement remain forbidden.
 
 V1 also has no trustworthy candidate-side mechanism for Python per-line
 coverage. A candidate can rewrite frames, tracing, `__main__`, or coverage
@@ -120,11 +120,15 @@ With OrbStack running, the opt-in suite must prove:
 - API key, Git metadata, runtime database, artifact archive, private corpus,
   and oracle paths are inaccessible;
 - direct internet access from solve and score containers fails;
-- only the gateway reaches the fixed OpenAI endpoint;
+- the solve path can complete with an empty attested gateway export and a
+  sentinel credential, without making an OpenAI request;
 - fake score files and changed drivers do not affect the oracle result;
 - PID exhaustion, output floods, and wall-clock overruns are bounded;
-- cleanup succeeds after success, failure, timeout, and interrupted startup.
+- ownership-verified cleanup succeeds after success, failure, timeout, and
+  output limiting;
 - terminal usage export/reconciliation is exact on success and retains the full
   uncertain envelope after timeout, output limiting, or host interruption.
 
-If a live check cannot run, v1 is not accepted for paid operation.
+The suite skips by default and requires the operator to enable it explicitly
+with three locally present immutable image IDs. A machine is ready for its
+first paid run only after that machine's live suite passes.

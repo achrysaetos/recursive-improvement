@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 from rsi.budget import TokenUsage
 from rsi.cli import app, create_cli, production_application
 from rsi.database import Database
+from rsi.docker_executor import CapabilityReport
 from rsi.evolution import IterationResult
 from rsi.models import ExperimentSpec, PricingSnapshot, ResourceLimits, ScoreVector
 from rsi.operator import (
@@ -473,7 +474,7 @@ def test_existing_experiment_commands_reject_cli_budget_drift_before_paid_work(
     cli = create_cli(application_factory=factory, api_key_reader=read_key)
     monkeypatch.setattr(
         "rsi.cli._require_paid_system",
-        lambda _paths: events.append("doctor"),
+        lambda _paths, _context: events.append("doctor"),
     )
 
     result = runner.invoke(
@@ -667,7 +668,16 @@ def test_injected_cli_executes_all_paid_lifecycle_commands_after_doctor_and_key_
         return "sk-environment-only"
 
     cli = create_cli(application_factory=factory, api_key_reader=read_key)
-    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths: events.append("doctor"))
+
+    def paid_preflight(_paths: RuntimePaths, context: ExperimentContext) -> None:
+        assert context.spec.image_digests == {
+            "solve": "sha256:" + "d" * 64,
+            "gateway": "sha256:" + "e" * 64,
+            "score": "sha256:" + "f" * 64,
+        }
+        events.append("doctor")
+
+    monkeypatch.setattr("rsi.cli._require_paid_system", paid_preflight)
     monkeypatch.setattr(
         "rsi.cli.preflight_baseline",
         lambda **_kwargs: _context(experiment_id=None, status="new"),
@@ -742,7 +752,7 @@ def test_paid_cli_failure_is_nonzero_and_never_echoes_secret_exception_text(
         application_factory=lambda _paths, _context_value, _key: application,
         api_key_reader=lambda: "sk-secret-material",
     )
-    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths: None)
+    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths, _context: None)
     monkeypatch.setattr(
         "rsi.cli.preflight_resume",
         lambda **_kwargs: _context(experiment_id=41, status="open"),
@@ -782,7 +792,7 @@ def test_paid_cli_factory_failure_is_type_only_and_never_echoes_exception_text(
         application_factory=factory,
         api_key_reader=lambda: "sk-factory-secret",
     )
-    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths: None)
+    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths, _context: None)
     monkeypatch.setattr(
         "rsi.cli.preflight_resume",
         lambda **_kwargs: _context(experiment_id=41, status="open"),
@@ -825,7 +835,7 @@ def test_factory_validation_failure_drops_secret_context_and_key_traceback_local
         application_factory=factory,
         api_key_reader=lambda: secret,
     )
-    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths: None)
+    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths, _context: None)
     monkeypatch.setattr(
         "rsi.cli.preflight_resume",
         lambda **_kwargs: _context(experiment_id=41, status="open"),
@@ -881,7 +891,7 @@ def test_paid_cli_persisted_fail_closed_status_exits_nonzero_after_printing(
         application_factory=lambda _paths, _context_value, _key: application,
         api_key_reader=lambda: "sk-memory-only",
     )
-    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths: None)
+    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths, _context: None)
     monkeypatch.setattr(
         f"rsi.cli.preflight_{command}",
         lambda **_kwargs: _context(experiment_id=41, status="open"),
@@ -1075,7 +1085,7 @@ def test_baseline_prints_status_reloaded_from_the_database(
         application_factory=lambda _paths, _context_value, _key: PersistingApplication(),
         api_key_reader=lambda: "sk-memory-only",
     )
-    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths: None)
+    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths, _context: None)
     monkeypatch.setattr(
         "rsi.cli.preflight_baseline",
         lambda **_kwargs: _context(experiment_id=None, status="new"),
@@ -1158,6 +1168,23 @@ def test_real_paid_orchestration_reads_environment_value_once_after_doctor(
     monkeypatch.setattr(
         "rsi.doctor.LocalSystem.free_disk_bytes",
         lambda _self, _path: 100 * 1024**3,
+    )
+    monkeypatch.setattr(
+        "rsi.docker_executor.LocalDockerExecutor.probe_capabilities",
+        lambda _self, _image: CapabilityReport(
+            usable=True,
+            failures=(),
+            docker_context="orbstack",
+            docker_endpoint="unix:///private/tmp/orbstack.sock",
+            server_api_version="1.47",
+            server_os="linux",
+            server_architecture="arm64",
+            cgroup_version="2",
+            seccomp_enabled=True,
+            image_os="linux",
+            image_architecture="arm64",
+            image_digest_verified=True,
+        ),
     )
     spec = tmp_path / "spec.json"
     spec.write_text(_spec().model_dump_json(), encoding="utf-8")

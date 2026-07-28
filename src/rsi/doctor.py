@@ -7,10 +7,18 @@ import platform
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
+
+from rsi.docker_executor import (
+    CapabilityReport,
+    DockerExecutorConfig,
+    LocalDockerExecutor,
+    SubprocessCommandRunner,
+)
 
 
 class SystemProbe(Protocol):
@@ -27,6 +35,10 @@ class SystemProbe(Protocol):
     def docker_context(self) -> str | None: ...
 
     def free_disk_bytes(self, path: Path) -> int: ...
+
+
+class DockerCapabilityProbe(Protocol):
+    def probe_capabilities(self, image: str) -> CapabilityReport: ...
 
 
 class DoctorStatus(StrEnum):
@@ -111,10 +123,21 @@ class LocalSystem:
 class Doctor:
     MINIMUM_FREE_BYTES = 20 * 1024**3
 
-    def __init__(self, system: SystemProbe | None = None) -> None:
+    def __init__(
+        self,
+        system: SystemProbe | None = None,
+        *,
+        capability_probe: DockerCapabilityProbe | None = None,
+    ) -> None:
         self.system = system or LocalSystem()
+        self._capability_probe = capability_probe
 
-    def run(self, data_root: Path) -> DoctorReport:
+    def run(
+        self,
+        data_root: Path,
+        *,
+        image_digests: Mapping[str, str] | None = None,
+    ) -> DoctorReport:
         python_version = self.system.python_version()
         machine = self.system.machine()
         server = self.system.docker_server_version()
@@ -122,7 +145,7 @@ class Doctor:
         docker_context = self.system.docker_context()
         free_bytes = self.system.free_disk_bytes(data_root)
         has_api_key = self.system.has_api_key()
-        checks = (
+        checks = [
             DoctorCheck(
                 "python",
                 python_version == (3, 12),
@@ -166,6 +189,61 @@ class Doctor:
                 free_bytes >= self.MINIMUM_FREE_BYTES,
                 f"{free_bytes / 1024**3:.1f} GiB free; require at least 20 GiB",
             ),
-        )
+        ]
+        if image_digests is not None:
+            probe = self._capability_probe or _local_capability_probe(data_root)
+            for role in ("solve", "gateway", "score"):
+                image = image_digests.get(role)
+                if image is None:
+                    checks.append(
+                        DoctorCheck(
+                            f"docker_image_{role}",
+                            False,
+                            f"frozen {role} image digest is absent",
+                        )
+                    )
+                    continue
+                try:
+                    capability = probe.probe_capabilities(image)
+                except Exception as error:
+                    checks.append(
+                        DoctorCheck(
+                            f"docker_image_{role}",
+                            False,
+                            f"strong Docker probe failed: {type(error).__name__}",
+                        )
+                    )
+                    continue
+                detail = _capability_detail(capability)
+                checks.append(
+                    DoctorCheck(
+                        f"docker_image_{role}",
+                        capability.usable,
+                        detail,
+                    )
+                )
         status = DoctorStatus.READY if all(check.ok for check in checks) else DoctorStatus.BLOCKED
-        return DoctorReport(status=status, checks=checks)
+        return DoctorReport(status=status, checks=tuple(checks))
+
+
+def _local_capability_probe(data_root: Path) -> LocalDockerExecutor:
+    return LocalDockerExecutor(
+        runner=SubprocessCommandRunner(),
+        config=DockerExecutorConfig(
+            egress_network="rsi-egress",
+            protected_roots=(data_root.resolve(strict=False), Path.cwd().resolve(strict=False)),
+        ),
+    )
+
+
+def _capability_detail(report: CapabilityReport) -> str:
+    if report.failures:
+        return "; ".join(report.failures)
+    return (
+        f"context={report.docker_context}; endpoint={report.docker_endpoint}; "
+        f"api={report.server_api_version}; server={report.server_os}/"
+        f"{report.server_architecture}; cgroup=v{report.cgroup_version}; "
+        f"seccomp={'enabled' if report.seccomp_enabled else 'disabled'}; "
+        "limits=memory,pids; "
+        f"image={report.image_os}/{report.image_architecture}; digest=verified"
+    )

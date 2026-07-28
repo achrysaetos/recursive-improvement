@@ -21,6 +21,7 @@ from rsi.operator import (
     OperatorValidationError,
     build_report,
     inspection,
+    load_experiment_spec,
     preflight_audit,
     preflight_baseline,
     preflight_evolve,
@@ -119,8 +120,11 @@ def _database(paths: RuntimePaths, *, require_existing: bool) -> Database:
     return database
 
 
-def _require_paid_system(paths: RuntimePaths) -> None:
-    report = Doctor().run(paths.root)
+def _require_paid_system(paths: RuntimePaths, context: ExperimentContext) -> None:
+    report = Doctor().run(
+        paths.root,
+        image_digests=context.spec.image_digests,
+    )
     if report.status is DoctorStatus.BLOCKED:
         failures = "; ".join(
             f"{check.name}: {check.detail}" for check in report.checks if not check.ok
@@ -183,11 +187,24 @@ def _require_applied_statuses(command: str, statuses: tuple[str, ...]) -> None:
 
 
 @app.command()
-def doctor(data_root: DataRootOption = None) -> None:
+def doctor(
+    data_root: DataRootOption = None,
+    spec: Annotated[
+        Path | None,
+        typer.Option("--spec", exists=True, dir_okay=False, resolve_path=True),
+    ] = None,
+) -> None:
     """Check Python, API credentials, Docker/OrbStack, architecture, and disk."""
 
     paths = _paths(data_root)
-    report = Doctor().run(paths.root)
+    try:
+        experiment_spec = load_experiment_spec(spec) if spec is not None else None
+    except OperatorValidationError as error:
+        _abort(str(error))
+    report = Doctor().run(
+        paths.root,
+        image_digests=(experiment_spec.image_digests if experiment_spec is not None else None),
+    )
     for check in report.checks:
         marker = "ok" if check.ok else "blocked"
         typer.echo(f"[{marker}] {check.name}: {check.detail}")
@@ -233,7 +250,7 @@ def baseline(
             max_usd=max_usd,
             paths=paths,
         )
-        _require_paid_system(paths)
+        _require_paid_system(paths, command_context)
     except OperatorValidationError as error:
         _abort(str(error))
     application = _application(
@@ -276,7 +293,7 @@ def evolve(
             iterations=iterations,
             max_usd=max_usd,
         )
-        _require_paid_system(paths)
+        _require_paid_system(paths, command_context)
     except OperatorValidationError as error:
         _abort(str(error))
     application = _application(
@@ -315,7 +332,7 @@ def resume(
             experiment_id=experiment,
             max_usd=max_usd,
         )
-        _require_paid_system(paths)
+        _require_paid_system(paths, command_context)
     except OperatorValidationError as error:
         _abort(str(error))
     application = _application(
@@ -358,7 +375,7 @@ def audit(
             candidate_id=candidate,
             max_usd=max_usd,
         )
-        _require_paid_system(paths)
+        _require_paid_system(paths, command_context)
     except OperatorValidationError as error:
         _abort(str(error))
     application = _application(

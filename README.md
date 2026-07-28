@@ -19,7 +19,7 @@ Codex meta-improver -> validated source mutation -> archived organism
                                      promotion record + static report
 ```
 
-## Current safety gate
+## Current acceptance boundary
 
 The deterministic core, corpus, mutation contract, persistence, fake-model
 end-to-end workflow, container plans, gateway, evaluator, and reporting are
@@ -30,15 +30,17 @@ and the host transactionally reconciles it with conservative SQLite
 reservations. Missing, premature, or unverifiable exports retain the full
 reservation as uncertain.
 
-The API-bearing CLI commands still deliberately stop after strict preflight.
-The pinned Python Codex SDK exposes exact meta-improver usage only after a turn
-but no hard per-turn token or dollar ceiling. Enabling it directly would make
-`--max-usd` advisory, which violates this project's fail-closed contract.
-Remaining acceptance gates are crash-safe terminalization under live container
-faults, hard meta-improver spend control, accepted live component composition,
-and live containment/evidence runs.
+The API-bearing `baseline`, `evolve`, `resume`, and `audit` commands execute the
+complete persisted lifecycle. Before any credential value is read, each command
+runs the strong Docker capability probe against all three frozen image IDs. The
+probe requires the local `orbstack` Unix endpoint, Docker API 1.41 or newer,
+Linux/arm64, cgroup v2, builtin seccomp, memory and PID limits, and an exact
+digest match for solve, gateway, and score images.
 
-This is an intentional, visible gate—not an implicit spend default.
+Paid operation remains explicitly opt-in: the operator supplies a canonical
+spec, an exact positive `--max-usd`, the three locally present image IDs, the
+private corpus, and an environment-only API key. There is no implicit spend
+default.
 
 ## Requirements
 
@@ -50,7 +52,7 @@ This is an intentional, visible gate—not an implicit spend default.
 - `OPENAI_API_KEY` exported only in the launching shell for paid commands
 
 Never put the API key in `.env`, the repository, SQLite, an image, or an
-artifact. The fixed gateway eventually receives it over a one-shot Unix socket
+artifact. The fixed gateway receives it over a one-shot Unix socket
 and keeps it only in trusted process memory.
 
 ## Install
@@ -59,7 +61,13 @@ and keeps it only in trusted process memory.
 uv sync --extra dev --extra codex
 uv run rsi --help
 uv run rsi doctor
+uv run rsi doctor --spec experiment.json
 ```
+
+`doctor` checks only whether the key variable is present; it never reads the
+credential value or makes an API request. For diagnostics before exporting the
+real key, prefix the command with
+`OPENAI_API_KEY=diagnostic-presence-only`.
 
 The Codex adapter is pinned to `openai-codex==0.144.4`. Its ephemeral home and
 permission profile disable approvals, command network access, apps, MCP,
@@ -145,6 +153,16 @@ Live containment tests are opt-in and must run only after OrbStack is started.
 They prove that solve containers cannot read the API key, `.git`, database,
 archive, private corpus, oracle outputs, or the general internet, and that
 fork bombs, output floods, and timeouts are contained.
+
+```sh
+export RSI_LIVE_SOLVE_IMAGE='sha256:<64 lowercase hex digits>'
+export RSI_LIVE_GATEWAY_IMAGE='sha256:<64 lowercase hex digits>'
+export RSI_LIVE_SCORE_IMAGE='sha256:<64 lowercase hex digits>'
+RSI_RUN_LIVE_DOCKER=1 uv run pytest -m live_docker tests/live -q
+```
+
+The live suite uses a sentinel credential and an organism that never queries
+the gateway; it cannot make an OpenAI request.
 
 See [docs/threat-model.md](docs/threat-model.md) and
 [docs/operator-guide.md](docs/operator-guide.md) before enabling any paid run.

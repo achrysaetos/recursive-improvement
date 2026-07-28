@@ -62,6 +62,35 @@ def test_scripted_probe_imports_renders_acts_retries_and_terminates(
     assert all(not lines for lines in covered.values())
 
 
+def test_scripted_probe_verifies_exact_output_truncation_semantics(
+    tmp_path: Path,
+) -> None:
+    organism = _organism_fixture(tmp_path)
+    runtime = organism / "runtime.py"
+    source = runtime.read_text(encoding="utf-8")
+    runtime.write_text(
+        source.replace(
+            "tail_chars = config.max_output_chars - head_chars",
+            "tail_chars = config.max_output_chars - head_chars - 1",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    stdout = io.StringIO()
+
+    returncode = run_activation_probe(
+        organism_path=organism / "agent.py",
+        prompt_paths=(),
+        stdout=stdout,
+        stderr=io.StringIO(),
+    )
+
+    assert returncode == 0
+    report = json.loads(stdout.getvalue())
+    assert report["imports_ok"] is True
+    assert report["scripted_probe_ok"] is False
+
+
 def test_candidate_stdout_is_discarded_so_probe_emits_one_json_line(
     tmp_path: Path,
 ) -> None:

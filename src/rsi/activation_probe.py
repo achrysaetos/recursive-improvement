@@ -41,6 +41,7 @@ def build_activation_report(
     raw_output: str,
     *,
     parent_executable_lines: dict[str, frozenset[int]],
+    trusted_covered_lines: dict[str, frozenset[int]] | None = None,
 ) -> ActivationReport:
     """Parse candidate evidence and retain every changed parent/candidate executable line."""
 
@@ -65,6 +66,7 @@ def build_activation_report(
         "scripted_probe_ok",
     )
     added_lines, removed_lines = _changed_lines(mutation)
+    trusted_covered = trusted_covered_lines or {}
 
     changed_executable: dict[str, frozenset[int]] = {}
     changed_covered: dict[str, frozenset[int]] = {}
@@ -80,7 +82,7 @@ def build_activation_report(
             removed_lines.get(path, frozenset()) & parent_executable_lines.get(path, frozenset())
         )
         changed_executable[path] = changed
-        changed_covered[path] = frozenset()
+        changed_covered[path] = trusted_covered.get(path, frozenset()) & changed
 
     return ActivationReport(
         imports_ok=imports_ok,

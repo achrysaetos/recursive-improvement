@@ -384,6 +384,66 @@ def test_experiment_closes_only_after_every_frozen_iteration_is_terminal(
     assert row["status"] == "closed"
 
 
+def test_prepared_child_persists_canonical_validation_evidence(tmp_path: Path) -> None:
+    db = Database(tmp_path / "results.sqlite")
+    db.migrate()
+    experiment = create_experiment(db, '{"iterations":1,"seed":7}')
+    parent = db.create_organism(experiment, "a" * 64, None, "archived")
+    mutation = db.create_or_get_mutation(
+        experiment_id=experiment,
+        parent_id=parent,
+        iteration=0,
+        idempotency_key=f"experiment:{experiment}:iteration:0",
+        selection_json="{}",
+    )
+    db.set_mutation_proposal(
+        mutation.id,
+        proposal_json="{}",
+        hypothesis="bounded knob",
+    )
+
+    organism_id = db.register_prepared_child(
+        mutation.id,
+        source_hash="b" * 64,
+        source_artifact_size_bytes=123,
+        source_artifact_relative_path=f"sources/{'b' * 64}.tar",
+        validation_json='{"policy_version":"dgm-v1-constrained-knob-v1"}',
+    )
+
+    assert organism_id is not None
+    persisted = db.mutation_by_key(f"experiment:{experiment}:iteration:0")
+    assert persisted is not None
+    assert persisted.validation_json == '{"policy_version":"dgm-v1-constrained-knob-v1"}'
+
+
+def test_prepared_child_rejects_noncanonical_validation_evidence(tmp_path: Path) -> None:
+    db = Database(tmp_path / "results.sqlite")
+    db.migrate()
+    experiment = create_experiment(db, '{"iterations":1,"seed":7}')
+    parent = db.create_organism(experiment, "a" * 64, None, "archived")
+    mutation = db.create_or_get_mutation(
+        experiment_id=experiment,
+        parent_id=parent,
+        iteration=0,
+        idempotency_key=f"experiment:{experiment}:iteration:0",
+        selection_json="{}",
+    )
+    db.set_mutation_proposal(
+        mutation.id,
+        proposal_json="{}",
+        hypothesis="bounded knob",
+    )
+
+    with pytest.raises(ValueError, match="canonical JSON"):
+        db.register_prepared_child(
+            mutation.id,
+            source_hash="b" * 64,
+            source_artifact_size_bytes=123,
+            source_artifact_relative_path=f"sources/{'b' * 64}.tar",
+            validation_json='{ "policy_version": "not-canonical" }',
+        )
+
+
 def test_experiment_close_rejects_missing_iterations(tmp_path: Path) -> None:
     db = Database(tmp_path / "results.sqlite")
     db.migrate()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -22,6 +23,11 @@ from rsi.docker_executor import (
     DockerExecutionError,
     DockerExecutionResult,
     LocalDockerExecutor,
+)
+from rsi.knob_mutation import (
+    KnobMutationError,
+    RuntimeKnobMutation,
+    inspect_runtime_knob_mutation,
 )
 from rsi.models import MutationProposal, ResourceLimits
 from rsi.mutations import (
@@ -56,9 +62,8 @@ class DockerActivationProbe:
     """Production activation adapter using the immutable solve image.
 
     Candidate code executes only in the solve container's disposable child
-    interpreter.  V1 accepts no per-line coverage claim from that process, so
-    every changed executable line fails activation; only statically
-    non-executable edits can pass this gate.
+    interpreter. Candidate-produced per-line coverage remains untrusted. The
+    trusted host approves only the structurally constrained runtime knob line.
     """
 
     def __init__(
@@ -84,6 +89,15 @@ class DockerActivationProbe:
         mutation: ValidatedMutation,
     ) -> ActivationReport:
         parent_executable_lines = executable_line_inventory(parent_root)
+        try:
+            knob = inspect_runtime_knob_mutation(
+                parent_root,
+                candidate_root,
+                changed_paths=mutation.changed_paths,
+            )
+        except KnobMutationError as error:
+            raise ActivationOutputError(str(error)) from error
+        trusted_covered = {} if knob is None else {"runtime.py": knob.covered_lines}
         spec = ActivationProbeSpec(
             run_id=f"activation-{self._token_hex(8)}",
             solve_image=self._solve_image,
@@ -106,6 +120,7 @@ class DockerActivationProbe:
             mutation,
             result.stdout,
             parent_executable_lines=parent_executable_lines,
+            trusted_covered_lines=trusted_covered,
         )
 
 
@@ -114,6 +129,7 @@ class SourceSnapshot:
     digest: str
     size_bytes: int
     changed_paths: tuple[str, ...] = ()
+    validation_json: str = ""
 
 
 class OrganismSourceRepository:
@@ -126,6 +142,7 @@ class OrganismSourceRepository:
         database: Database,
         scratch_root: Path,
         activation: ActivationProbe,
+        solve_image_digest: str | None = None,
         validator: MutationValidator | None = None,
         exporter: BaselineOrganismExporter | None = None,
     ) -> None:
@@ -133,6 +150,7 @@ class OrganismSourceRepository:
         self.database = database
         self.scratch_root = scratch_root.expanduser().resolve(strict=False)
         self.activation = activation
+        self.solve_image_digest = solve_image_digest
         self.validator = validator or MutationValidator(DEFAULT_ORGANISM_POLICY)
         self.exporter = exporter or BaselineOrganismExporter()
         self.scratch_root.mkdir(parents=True, exist_ok=True)
@@ -164,6 +182,7 @@ class OrganismSourceRepository:
                 limits=limits,
                 prompt_paths=selected_validator.policy.prompt_paths,
             ),
+            solve_image_digest=solve_image,
             validator=selected_validator,
             exporter=exporter,
         )
@@ -204,6 +223,14 @@ class OrganismSourceRepository:
             self.store.materialize_tree(parent_digest, candidate)
             self.validator.apply(validated, candidate)
             try:
+                knob = inspect_runtime_knob_mutation(
+                    parent,
+                    candidate,
+                    changed_paths=validated.changed_paths,
+                )
+            except KnobMutationError as error:
+                raise MutationRejected("malformed_source_tree", str(error)) from error
+            try:
                 report = self.activation.probe(
                     parent_root=parent,
                     candidate_root=candidate,
@@ -215,12 +242,19 @@ class OrganismSourceRepository:
                     str(error),
                 ) from error
             self.validator.require_activation(validated, report)
+            validation_json = _validation_json(
+                validated,
+                knob=knob,
+                semantic_result="passed",
+                solve_image_digest=self.solve_image_digest,
+            )
             artifact = self.store.put_tree(candidate)
         self._register(artifact)
         return SourceSnapshot(
             digest=artifact.digest,
             size_bytes=artifact.size_bytes,
             changed_paths=validated.changed_paths,
+            validation_json=validation_json,
         )
 
     @contextmanager
@@ -248,3 +282,33 @@ class OrganismSourceRepository:
             size_bytes=artifact.size_bytes,
             relative_path=relative.as_posix(),
         )
+
+
+def _validation_json(
+    mutation: ValidatedMutation,
+    *,
+    knob: RuntimeKnobMutation | None,
+    semantic_result: str,
+    solve_image_digest: str | None,
+) -> str:
+    knob_document = (
+        None
+        if knob is None
+        else {
+            "name": "OrganismConfig.max_output_chars",
+            "new_value": knob.new_value,
+            "old_value": knob.old_value,
+        }
+    )
+    return json.dumps(
+        {
+            "changed_paths": list(mutation.changed_paths),
+            "diff_sha256": mutation.diff_sha256,
+            "knob": knob_document,
+            "policy_version": "dgm-v1-constrained-knob-v1",
+            "semantic_result": semantic_result,
+            "solve_image_digest": solve_image_digest,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )

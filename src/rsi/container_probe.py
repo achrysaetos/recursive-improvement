@@ -16,7 +16,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path, PurePosixPath
 from types import CodeType, ModuleType
-from typing import TextIO
+from typing import TextIO, cast
 
 from jinja2 import Environment, StrictUndefined, TemplateError
 
@@ -336,6 +336,8 @@ def _exercise_agent(module: ModuleType) -> bool:
     agent_type = getattr(module, "OrganismAgent", None)
     if not isinstance(agent_type, type):
         return False
+    if not _exercise_output_truncation(agent_type):
+        return False
     action_model = _ScriptedModel(
         (
             _bash_response(_ACTION_COMMAND, "activation-action"),
@@ -380,6 +382,54 @@ def _exercise_agent(module: ModuleType) -> bool:
         and retry_environment.commands == [_SUBMISSION_COMMAND]
         and len(retry_model.histories) == 2
     )
+
+
+def _exercise_output_truncation(agent_type: type[object]) -> bool:
+    """Verify the immutable below/above-boundary output contract."""
+
+    runtime_module = sys.modules.get(agent_type.__module__)
+    if runtime_module is None:
+        return False
+    config_type = getattr(runtime_module, "OrganismConfig", None)
+    render_observation = getattr(runtime_module, "_render_observation", None)
+    result_type = getattr(runtime_module, "CommandResult", None)
+    if (
+        not isinstance(config_type, type)
+        or not callable(render_observation)
+        or not isinstance(result_type, type)
+    ):
+        return False
+    config = config_type()
+    limit = getattr(config, "max_output_chars", None)
+    if type(limit) is not int or limit not in {2_000, 5_000, 10_000, 20_000}:
+        return False
+    short_output = "s" * limit
+    short = cast(
+        str,
+        render_observation(
+            result=result_type(output=short_output, returncode=0),
+            config=config,
+            template_vars={},
+        ),
+    )
+    expected_short = f"<returncode>0</returncode>\n<output>{short_output}</output>\n"
+    long_output = "h" * (limit // 2) + "1234567" + "t" * (limit - limit // 2)
+    long = cast(
+        str,
+        render_observation(
+            result=result_type(output=long_output, returncode=0),
+            config=config,
+            template_vars={},
+        ),
+    )
+    expected_long = (
+        "<returncode>0</returncode>\n"
+        "<warning>Command output was truncated.</warning>\n"
+        f"<output_head>{'h' * (limit // 2)}</output_head>\n"
+        "<elided_chars>7</elided_chars>\n"
+        f"<output_tail>{'t' * (limit - limit // 2)}</output_tail>\n"
+    )
+    return short == expected_short and long == expected_long
 
 
 def _bash_response(command: str, call_id: str) -> ModelResponse:

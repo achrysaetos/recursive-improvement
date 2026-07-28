@@ -41,6 +41,7 @@ class PreparedChild:
     source_hash: str
     source_artifact_size_bytes: int
     source_artifact_relative_path: str
+    validation_json: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +245,7 @@ class EvolutionController:
                     source_hash=child.source_hash,
                     source_artifact_size_bytes=child.source_artifact_size_bytes,
                     source_artifact_relative_path=child.source_artifact_relative_path,
+                    validation_json=child.validation_json,
                 )
                 if organism_id is None:
                     self.database.mark_mutation_status(

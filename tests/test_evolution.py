@@ -163,6 +163,7 @@ class FakeRuntime:
             source_hash=self.source_hash,
             source_artifact_size_bytes=111 if self.source_hash == "a" * 64 else 123,
             source_artifact_relative_path=f"sources/{self.source_hash}.tar",
+            validation_json='{"policy_version":"test-v1"}',
         )
 
     def evaluate(self, request: EvaluationRequest) -> EvaluationOutcome:
@@ -232,6 +233,9 @@ def test_end_to_end_persists_exact_plan_replay_and_artifacts_before_aggregation(
     assert database.count_rows("evaluations") == 56
     assert database.count_rows("causal_replays") == 4
     assert database.count_rows("artifacts") == 58
+    mutation = database.mutation_by_key(f"experiment:{experiment_id}:iteration:0")
+    assert mutation is not None
+    assert mutation.validation_json == '{"policy_version":"test-v1"}'
 
     report = build_report(database, experiment_id=experiment_id, data_root=tmp_path)
     assert len(report.causal_replays) == 4

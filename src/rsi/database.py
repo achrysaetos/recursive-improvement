@@ -39,6 +39,7 @@ class MutationRecord:
     parent_id: int
     hypothesis: str
     proposal_json: str
+    validation_json: str | None
     selection_json: str
     stage: str
     status: str
@@ -560,7 +561,22 @@ class Database:
         source_hash: str,
         source_artifact_size_bytes: int,
         source_artifact_relative_path: str,
+        validation_json: str,
     ) -> int | None:
+        try:
+            validation_document = json.loads(validation_json)
+        except (json.JSONDecodeError, UnicodeError) as error:
+            raise ValueError("validation evidence must be canonical JSON") from error
+        if (
+            not isinstance(validation_document, dict)
+            or json.dumps(
+                validation_document,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            != validation_json
+        ):
+            raise ValueError("validation evidence must be a canonical JSON object")
         timestamp = _now()
         with self.connect() as connection, connection:
             source_path = self._validated_artifact_metadata(
@@ -579,9 +595,15 @@ class Database:
             )
             mutation = self._mutation_row(connection, mutation_id)
             if mutation["organism_id"] is not None:
+                if str(mutation["validation_json"]) != validation_json:
+                    raise ValueError("persisted validation evidence differs on replay")
                 return int(mutation["organism_id"])
             if str(mutation["stage"]) != "proposed":
                 raise ValueError(f"cannot register child at stage {mutation['stage']}")
+            connection.execute(
+                "UPDATE mutations SET validation_json = ? WHERE id = ?",
+                (validation_json, mutation_id),
+            )
             duplicate = connection.execute(
                 """
                 SELECT id FROM organisms
@@ -1498,6 +1520,9 @@ class Database:
             parent_id=int(row["parent_id"]),
             hypothesis=str(row["hypothesis"]),
             proposal_json=str(row["proposal_json"]),
+            validation_json=(
+                None if row["validation_json"] is None else str(row["validation_json"])
+            ),
             selection_json=str(row["selection_json"]),
             stage=str(row["stage"]),
             status=str(row["status"]),

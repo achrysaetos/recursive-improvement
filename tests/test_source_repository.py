@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 from pathlib import Path
 
 import pytest
@@ -149,6 +151,35 @@ def _executable_proposal(parent_id: int) -> MutationProposal:
     )
 
 
+def _knob_proposal(parent_id: int, *, extra_change: bool = False) -> MutationProposal:
+    hunk = (
+        "@@ -51,7 +51,7 @@\n"
+        " \n"
+        " @dataclass(frozen=True, slots=True)\n"
+        " class OrganismConfig:\n"
+        "     max_consecutive_format_errors: int = 3\n"
+        "-    max_output_chars: int = 10_000\n"
+        "+    max_output_chars: int = 20_000\n"
+    )
+    if extra_change:
+        hunk += (
+            "-    system_template: str = DEFAULT_SYSTEM_TEMPLATE\n"
+            '+    system_template: str = DEFAULT_SYSTEM_TEMPLATE + ""\n'
+        )
+    else:
+        hunk += "     system_template: str = DEFAULT_SYSTEM_TEMPLATE\n"
+    hunk += "     task_template: str = DEFAULT_TASK_TEMPLATE\n"
+    return MutationProposal(
+        parent_id=parent_id,
+        hypothesis="Select a larger bounded command-output window.",
+        expected_behavior="Long command output retains a larger exact head and tail.",
+        risks=("Larger observations use more context.",),
+        unified_diff=(
+            f"diff --git a/runtime.py b/runtime.py\n--- a/runtime.py\n+++ b/runtime.py\n{hunk}"
+        ),
+    )
+
+
 def test_baseline_and_valid_child_are_content_addressed_registered_and_recoverable(
     tmp_path: Path,
 ) -> None:
@@ -226,6 +257,15 @@ def test_parent_export_is_disposable_and_read_from_verified_snapshot(tmp_path: P
 def test_docker_activation_probe_requires_clean_completed_execution(
     tmp_path: Path,
 ) -> None:
+    parent = tmp_path / "parent"
+    candidate = tmp_path / "candidate"
+    parent.mkdir()
+    candidate.mkdir()
+    (parent / "runtime.py").write_text('"""parent"""\n', encoding="utf-8")
+    (candidate / "runtime.py").write_text(
+        '"""parent"""\n# activation-probe-covered marker\n',
+        encoding="utf-8",
+    )
     executor = RecordingDockerExecutor(
         DockerExecutionResult(
             status="completed",
@@ -253,13 +293,22 @@ def test_docker_activation_probe_requires_clean_completed_execution(
 
     with pytest.raises(ActivationOutputError, match="stderr"):
         probe.probe(
-            parent_root=tmp_path / "parent",
-            candidate_root=tmp_path / "candidate",
+            parent_root=parent,
+            candidate_root=candidate,
             mutation=validated,
         )
 
 
 def test_docker_activation_probe_strictly_parses_clean_stdout(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    candidate = tmp_path / "candidate"
+    parent.mkdir()
+    candidate.mkdir()
+    (parent / "runtime.py").write_text('"""parent"""\n', encoding="utf-8")
+    (candidate / "runtime.py").write_text(
+        '"""parent"""\n# activation-probe-covered marker\n',
+        encoding="utf-8",
+    )
     raw = (
         '{"covered_lines":{"runtime.py":[]},"executable_lines":{"runtime.py":[]},'
         '"imports_ok":true,"rendered_prompt_paths":["runtime.py"],"schema":1,'
@@ -293,8 +342,8 @@ def test_docker_activation_probe_strictly_parses_clean_stdout(tmp_path: Path) ->
     ).validator.inspect(_proposal(7), expected_parent_id=7)
 
     report = probe.probe(
-        parent_root=tmp_path / "parent",
-        candidate_root=tmp_path / "candidate",
+        parent_root=parent,
+        candidate_root=candidate,
         mutation=validated,
     )
 
@@ -354,3 +403,64 @@ def test_docker_composition_rejects_every_changed_executable_line(
 
     assert database.count_rows("artifacts") == 1
     assert not any(repository.scratch_root.iterdir())
+
+
+def test_docker_composition_accepts_only_the_trusted_runtime_knob_and_emits_evidence(
+    tmp_path: Path,
+) -> None:
+    database = Database(tmp_path / "state" / "results.sqlite")
+    database.migrate()
+    solve_image = "sha256:" + "a" * 64
+    repository = OrganismSourceRepository.for_docker(
+        store=FilesystemArtifactStore(tmp_path / "state" / "artifacts"),
+        database=database,
+        scratch_root=tmp_path / "state" / "workspaces",
+        executor=InProcessProbeExecutor(),  # type: ignore[arg-type]
+        solve_image=solve_image,
+        limits=ResourceLimits(),
+    )
+    baseline = repository.create_baseline()
+    proposal = _knob_proposal(7)
+
+    child = repository.prepare_child(
+        parent_digest=baseline.digest,
+        proposal=proposal,
+        expected_parent_id=7,
+    )
+
+    assert child.digest != baseline.digest
+    assert json.loads(child.validation_json) == {
+        "changed_paths": ["runtime.py"],
+        "diff_sha256": hashlib.sha256(proposal.unified_diff.encode()).hexdigest(),
+        "knob": {
+            "name": "OrganismConfig.max_output_chars",
+            "new_value": 20_000,
+            "old_value": 10_000,
+        },
+        "policy_version": "dgm-v1-constrained-knob-v1",
+        "semantic_result": "passed",
+        "solve_image_digest": solve_image,
+    }
+
+
+def test_docker_composition_rejects_knob_plus_a_second_ast_change(
+    tmp_path: Path,
+) -> None:
+    database = Database(tmp_path / "state" / "results.sqlite")
+    database.migrate()
+    repository = OrganismSourceRepository.for_docker(
+        store=FilesystemArtifactStore(tmp_path / "state" / "artifacts"),
+        database=database,
+        scratch_root=tmp_path / "state" / "workspaces",
+        executor=InProcessProbeExecutor(),  # type: ignore[arg-type]
+        solve_image="sha256:" + "a" * 64,
+        limits=ResourceLimits(),
+    )
+    baseline = repository.create_baseline()
+
+    with pytest.raises(MutationRejected, match="changed executable lines are uncovered"):
+        repository.prepare_child(
+            parent_digest=baseline.digest,
+            proposal=_knob_proposal(7, extra_change=True),
+            expected_parent_id=7,
+        )

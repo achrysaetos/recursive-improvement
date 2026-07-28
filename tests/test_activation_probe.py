@@ -105,6 +105,32 @@ diff --git a/agent.py b/agent.py
         )
 
 
+def test_builder_uses_only_trusted_host_approved_executable_lines() -> None:
+    mutation = _validated(
+        """\
+diff --git a/agent.py b/agent.py
+--- a/agent.py
++++ b/agent.py
+@@ -1 +1 @@
+-VALUE = 1
++VALUE = 2
+"""
+    )
+
+    report = build_activation_report(
+        mutation,
+        _probe_document(
+            executable_lines={"agent.py": [1], "prompts.py": [1, 2]},
+            covered_lines={"agent.py": [], "prompts.py": []},
+        ),
+        parent_executable_lines={"agent.py": frozenset({1})},
+        trusted_covered_lines={"agent.py": frozenset({1})},
+    )
+
+    assert report.executable_lines == {"agent.py": frozenset({1})}
+    assert report.covered_lines == {"agent.py": frozenset({1})}
+
+
 def test_builder_keeps_changed_python_path_with_no_executable_additions() -> None:
     mutation = _validated(
         """\

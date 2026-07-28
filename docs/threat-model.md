@@ -86,14 +86,28 @@ terminalization, hard meta-improver spend control, accepted live composition of
 the controller/gateway/evaluator path, and live containment evidence. None may
 be replaced with an estimated charge or a timeout.
 
-V1 also has no trustworthy outside-the-candidate mechanism for Python
-per-line coverage. A candidate can rewrite frames, tracing, `__main__`, or
-coverage objects in any interpreter where its code runs. The activation gate
-therefore accepts no candidate-produced coverage evidence and rejects every
-changed executable line as uncovered. Statically non-executable comment and
-prompt-body edits may still pass import, scripted-behavior, and rendering
-checks. This is intentionally conservative and must not be described as
-general executable mutation support.
+V1 also has no trustworthy candidate-side mechanism for Python per-line
+coverage. A candidate can rewrite frames, tracing, `__main__`, or coverage
+objects in any interpreter where its code runs, so the activation gate rejects
+every non-empty candidate-produced coverage claim.
+
+The only executable exception is the integer default at
+`runtime.py::OrganismConfig.max_output_chars`. The trusted host parses parent
+and candidate ASTs without importing either tree, normalizes only that default,
+requires all remaining AST structure to be identical, and permits transitions
+only among `2000`, `5000`, `10000`, and `20000`. The immutable activation child
+then verifies exact untruncated and truncated head/tail/elision behavior below
+and above the selected limit. Only that host-classified source line is treated
+as covered; a second AST change, another changed file, a malformed tree, a
+boolean, or any other value remains rejected. Statically non-executable
+comment and prompt-body edits continue to pass only when the existing import,
+scripted-behavior, and rendering checks pass.
+
+The host persists canonical validation evidence before development evaluation:
+policy version, changed paths, diff SHA-256, optional old/new knob values,
+semantic result, and solve-image digest. This deliberately narrow exception
+must not be described as general executable mutation or candidate coverage
+support.
 
 ## Live acceptance evidence
 

@@ -48,6 +48,52 @@ class CausalReplaySummary(_ReportModel):
     reproduced: bool
 
 
+class MutationEvidence(_ReportModel):
+    mutation_id: int
+    proposal: dict[str, object]
+    selection: dict[str, object]
+    validation: dict[str, object] | None
+
+
+class EvaluationEvidence(_ReportModel):
+    evaluation_id: int
+    organism_id: int
+    task_id: str
+    split: Literal["development", "promotion", "audit"]
+    repetition: int
+    purpose: Literal["development", "promotion", "replay", "audit"]
+    case_set: Literal["hidden", "reserved"]
+    status: str
+    artifact_digest: str | None
+    artifact_kind: str | None
+    artifact_size_bytes: int | None
+    artifact_relative_path: str | None
+
+
+class ModelCallEvidence(_ReportModel):
+    call_id: int
+    organism_id: int | None
+    phase: str
+    provider: str
+    model: str
+    input_tokens: int
+    cached_input_tokens: int
+    output_tokens: int
+    reserved_usd: Decimal
+    actual_usd: Decimal | None
+    status: str
+    idempotency_key: str
+    response_artifact_digest: str | None
+
+
+class TransitionEvidence(_ReportModel):
+    category: Literal["experiment", "organism", "mutation", "evaluation"]
+    subject_id: int
+    from_value: str | None
+    to_value: str
+    detail: str
+
+
 class ReportData(_ReportModel):
     experiment_id: int = Field(gt=0)
     manifest_hash: str
@@ -58,6 +104,10 @@ class ReportData(_ReportModel):
     failures: tuple[FailureSummary, ...]
     causal_replays: tuple[CausalReplaySummary, ...]
     reproducibility_commands: tuple[str, ...]
+    mutations: tuple[MutationEvidence, ...] = ()
+    evaluation_evidence: tuple[EvaluationEvidence, ...] = ()
+    model_calls: tuple[ModelCallEvidence, ...] = ()
+    transitions: tuple[TransitionEvidence, ...] = ()
 
 
 _MARKDOWN = """\
@@ -111,6 +161,40 @@ Costs: ${{ evaluation.usd_cost }}; runtime {{ evaluation.wall_seconds }}s; inval
 
 {% for replay in report.causal_replays -%}
 - Child {{ replay.child_id }}, task `{{ replay.task_id }}`: {{ "reproduced" if replay.reproduced else "unconfirmed" }}
+{% else -%}
+- none
+{% endfor %}
+
+## Mutation, evaluation, model-call, and transition evidence
+
+### Mutations
+
+{% for mutation in report.mutations -%}
+- Mutation {{ mutation.mutation_id }} — proposal `{{ mutation.proposal }}`; selection `{{ mutation.selection }}`; typed validation `{{ mutation.validation }}`
+{% else -%}
+- none
+{% endfor %}
+
+### Evaluation identities and artifacts
+
+{% for evaluation in report.evaluation_evidence -%}
+- Evaluation {{ evaluation.evaluation_id }} — organism {{ evaluation.organism_id }}, task `{{ evaluation.task_id }}`, {{ evaluation.split }} / {{ evaluation.purpose }} / {{ evaluation.case_set }}, repetition {{ evaluation.repetition }}, {{ evaluation.status }}; artifact `{{ evaluation.artifact_digest }}` ({{ evaluation.artifact_kind }}, {{ evaluation.artifact_size_bytes }} bytes, `{{ evaluation.artifact_relative_path }}`)
+{% else -%}
+- none
+{% endfor %}
+
+### Model-call accounting
+
+{% for call in report.model_calls -%}
+- Call {{ call.call_id }} `{{ call.idempotency_key }}` — {{ call.provider }} / {{ call.model }} / {{ call.phase }}, {{ call.status }}; tokens {{ call.input_tokens }} input ({{ call.cached_input_tokens }} cached), {{ call.output_tokens }} output; reserved ${{ call.reserved_usd }}, actual ${{ call.actual_usd if call.actual_usd is not none else "unknown" }}; response artifact `{{ call.response_artifact_digest }}`
+{% else -%}
+- none
+{% endfor %}
+
+### State transition evidence
+
+{% for transition in report.transitions -%}
+- {{ transition.category }} {{ transition.subject_id }}: {{ transition.from_value if transition.from_value is not none else "created" }} → {{ transition.to_value }} — {{ transition.detail }}
 {% else -%}
 - none
 {% endfor %}
@@ -175,6 +259,16 @@ _HTML = """\
 
   <h2>Causal replay</h2>
   <ul>{% for replay in report.causal_replays %}<li>Child {{ replay.child_id }}, task <code>{{ replay.task_id }}</code>: <span class="{{ "ok" if replay.reproduced else "bad" }}">{{ "reproduced" if replay.reproduced else "unconfirmed" }}</span></li>{% else %}<li>none</li>{% endfor %}</ul>
+
+  <h2>Mutation, evaluation, model-call, and transition evidence</h2>
+  <h3>Mutations</h3>
+  <ul>{% for mutation in report.mutations %}<li>Mutation {{ mutation.mutation_id }} — proposal <code>{{ mutation.proposal }}</code>; selection <code>{{ mutation.selection }}</code>; typed validation <code>{{ mutation.validation }}</code></li>{% else %}<li>none</li>{% endfor %}</ul>
+  <h3>Evaluation identities and artifacts</h3>
+  <ul>{% for evaluation in report.evaluation_evidence %}<li>Evaluation {{ evaluation.evaluation_id }} — organism {{ evaluation.organism_id }}, task <code>{{ evaluation.task_id }}</code>, {{ evaluation.split }} / {{ evaluation.purpose }} / {{ evaluation.case_set }}, repetition {{ evaluation.repetition }}, {{ evaluation.status }}; artifact <code>{{ evaluation.artifact_digest }}</code> ({{ evaluation.artifact_kind }}, {{ evaluation.artifact_size_bytes }} bytes, <code>{{ evaluation.artifact_relative_path }}</code>)</li>{% else %}<li>none</li>{% endfor %}</ul>
+  <h3>Model-call accounting</h3>
+  <ul>{% for call in report.model_calls %}<li>Call {{ call.call_id }} <code>{{ call.idempotency_key }}</code> — {{ call.provider }} / {{ call.model }} / {{ call.phase }}, {{ call.status }}; tokens {{ call.input_tokens }} input ({{ call.cached_input_tokens }} cached), {{ call.output_tokens }} output; reserved ${{ call.reserved_usd }}, actual ${{ call.actual_usd if call.actual_usd is not none else "unknown" }}; response artifact <code>{{ call.response_artifact_digest }}</code></li>{% else %}<li>none</li>{% endfor %}</ul>
+  <h3>State transition evidence</h3>
+  <ul>{% for transition in report.transitions %}<li>{{ transition.category }} {{ transition.subject_id }}: {{ transition.from_value if transition.from_value is not none else "created" }} → {{ transition.to_value }} — {{ transition.detail }}</li>{% else %}<li>none</li>{% endfor %}</ul>
 
   <h2>Reproducibility</h2>
   {% for command in report.reproducibility_commands %}<pre>{{ command }}</pre>{% endfor %}

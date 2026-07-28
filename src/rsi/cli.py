@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Callable
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NoReturn, Protocol, cast
 
 import typer
 
+from rsi.application import ExperimentApplication
 from rsi.corpus_verifier import CorpusVerificationError, CorpusVerifier
 from rsi.database import Database
 from rsi.doctor import Doctor, DoctorStatus
 from rsi.operator import (
+    ExperimentContext,
     OperatorValidationError,
     build_report,
     inspection,
@@ -62,6 +67,29 @@ CorpusProfileOption = Annotated[
 ]
 
 
+class ApplicationFactory(Protocol):
+    def __call__(
+        self,
+        paths: RuntimePaths,
+        context: ExperimentContext,
+        api_key: str,
+    ) -> ExperimentApplication: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _CliDependencies:
+    application_factory: ApplicationFactory
+    api_key_reader: Callable[[], str]
+
+
+@app.callback()
+def _default_dependencies(context: typer.Context) -> None:
+    context.obj = _CliDependencies(
+        application_factory=production_application,
+        api_key_reader=_read_api_key,
+    )
+
+
 def _parse_budget(value: str) -> Decimal:
     try:
         budget = Decimal(value)
@@ -78,7 +106,7 @@ def _paths(data_root: Path | None) -> RuntimePaths:
     return paths
 
 
-def _abort(message: str, *, code: int = 2) -> None:
+def _abort(message: str, *, code: int = 2) -> NoReturn:
     typer.echo(f"error: {message}", err=True)
     raise typer.Exit(code)
 
@@ -100,12 +128,38 @@ def _require_paid_system(paths: RuntimePaths) -> None:
         raise OperatorValidationError(f"paid-command preflight is blocked: {failures}")
 
 
-def _runtime_not_composed(command: str, manifest_hash: str) -> None:
-    _abort(
-        f"{command} preflight passed for manifest {manifest_hash}, but execution was "
-        "not started: the production Docker/gateway runtime is not composed",
-        code=3,
-    )
+def _read_api_key() -> str:
+    api_key = os.environ.get("OPENAI_API_KEY", "")
+    if not api_key or any(character in api_key for character in "\x00\r\n"):
+        raise OperatorValidationError("OPENAI_API_KEY is missing or invalid")
+    return api_key
+
+
+def _application(
+    cli_context: typer.Context,
+    paths: RuntimePaths,
+    command_context: ExperimentContext,
+    *,
+    command: str,
+) -> ExperimentApplication:
+    dependencies = cast(_CliDependencies, cli_context.obj)
+    try:
+        api_key = dependencies.api_key_reader()
+        return dependencies.application_factory(paths, command_context, api_key)
+    except OperatorValidationError as error:
+        _abort(str(error))
+    except Exception as error:
+        _runtime_abort(command, error)
+
+
+def _runtime_abort(command: str, error: Exception) -> NoReturn:
+    _abort(f"{command} execution failed: {type(error).__name__}", code=3)
+
+
+def _require_applied_statuses(command: str, statuses: tuple[str, ...]) -> None:
+    failed = next((status for status in statuses if status != "applied"), None)
+    if failed is not None:
+        _abort(f"{command} stopped with persisted status {failed}", code=3)
 
 
 @app.command()
@@ -142,6 +196,7 @@ def corpus_verify(
 
 @app.command()
 def baseline(
+    cli_context: typer.Context,
     spec: Annotated[
         Path,
         typer.Option("--spec", exists=True, dir_okay=False, resolve_path=True),
@@ -153,7 +208,7 @@ def baseline(
 
     paths = _paths(data_root)
     try:
-        context = preflight_baseline(
+        command_context = preflight_baseline(
             spec_path=spec,
             max_usd=max_usd,
             paths=paths,
@@ -161,11 +216,22 @@ def baseline(
         _require_paid_system(paths)
     except OperatorValidationError as error:
         _abort(str(error))
-    _runtime_not_composed("baseline", context.manifest_hash)
+    application = _application(
+        cli_context,
+        paths,
+        command_context,
+        command="baseline",
+    )
+    try:
+        experiment_id = application.baseline(command_context)
+    except Exception as error:
+        _runtime_abort("baseline", error)
+    typer.echo(f"experiment={experiment_id} status=open baseline=complete")
 
 
 @app.command()
 def evolve(
+    cli_context: typer.Context,
     experiment: ExperimentOption,
     iterations: Annotated[
         int,
@@ -179,7 +245,7 @@ def evolve(
     paths = _paths(data_root)
     try:
         database = _database(paths, require_existing=True)
-        context = preflight_evolve(
+        command_context = preflight_evolve(
             database=database,
             paths=paths,
             experiment_id=experiment,
@@ -189,11 +255,27 @@ def evolve(
         _require_paid_system(paths)
     except OperatorValidationError as error:
         _abort(str(error))
-    _runtime_not_composed("evolve", context.manifest_hash)
+    application = _application(
+        cli_context,
+        paths,
+        command_context,
+        command="evolve",
+    )
+    try:
+        results = application.evolve(command_context, iterations=iterations)
+    except Exception as error:
+        _runtime_abort("evolve", error)
+    for result in results:
+        typer.echo(
+            f"experiment={experiment} mutation={result.mutation_id} "
+            f"status={result.status} organism={result.organism_id}"
+        )
+    _require_applied_statuses("evolve", tuple(result.status for result in results))
 
 
 @app.command()
 def resume(
+    cli_context: typer.Context,
     experiment: ExperimentOption,
     max_usd: BudgetOption,
     data_root: DataRootOption = None,
@@ -203,7 +285,7 @@ def resume(
     paths = _paths(data_root)
     try:
         database = _database(paths, require_existing=True)
-        context = preflight_resume(
+        command_context = preflight_resume(
             database=database,
             paths=paths,
             experiment_id=experiment,
@@ -212,11 +294,26 @@ def resume(
         _require_paid_system(paths)
     except OperatorValidationError as error:
         _abort(str(error))
-    _runtime_not_composed("resume", context.manifest_hash)
+    application = _application(
+        cli_context,
+        paths,
+        command_context,
+        command="resume",
+    )
+    try:
+        result = application.resume(command_context)
+    except Exception as error:
+        _runtime_abort("resume", error)
+    typer.echo(
+        f"experiment={experiment} mutation={result.mutation_id} "
+        f"status={result.status} organism={result.organism_id}"
+    )
+    _require_applied_statuses("resume", (result.status,))
 
 
 @app.command()
 def audit(
+    cli_context: typer.Context,
     experiment: ExperimentOption,
     candidate: Annotated[
         int,
@@ -230,7 +327,7 @@ def audit(
     paths = _paths(data_root)
     try:
         database = _database(paths, require_existing=True)
-        context = preflight_audit(
+        command_context = preflight_audit(
             database=database,
             paths=paths,
             experiment_id=experiment,
@@ -240,7 +337,17 @@ def audit(
         _require_paid_system(paths)
     except OperatorValidationError as error:
         _abort(str(error))
-    _runtime_not_composed("audit", context.manifest_hash)
+    application = _application(
+        cli_context,
+        paths,
+        command_context,
+        command="audit",
+    )
+    try:
+        application.audit(command_context, candidate_id=candidate)
+    except Exception as error:
+        _runtime_abort("audit", error)
+    typer.echo(f"experiment={experiment} audit candidate={candidate} status=complete")
 
 
 @app.command("inspect")
@@ -282,6 +389,137 @@ def report(
         _abort(str(error))
     for path in rendered:
         typer.echo(path)
+
+
+def production_application(
+    paths: RuntimePaths,
+    context: ExperimentContext,
+    api_key: str,
+) -> ExperimentApplication:
+    """Compose the real trusted runtime while keeping credentials in memory."""
+
+    from rsi.artifacts import FilesystemArtifactStore
+    from rsi.codex_improver import CodexImprover, PythonCodexBackend
+    from rsi.docker_executor import (
+        DockerExecutorConfig,
+        LocalDockerExecutor,
+        SubprocessCommandRunner,
+    )
+    from rsi.evolution import EvolutionController
+    from rsi.meta_improver import BudgetedImprover
+    from rsi.production_runtime import ProductionEvolutionRuntime
+    from rsi.source_repository import OrganismSourceRepository
+    from rsi.sqlite_budget import SqliteBudgetLedger
+
+    database = Database(paths.database)
+    database.migrate()
+    artifact_store = FilesystemArtifactStore(paths.artifacts)
+    protected_paths = (
+        paths.database,
+        paths.artifacts,
+        paths.private_corpus,
+        paths.codex_homes,
+        Path.cwd().resolve(),
+    )
+    executor = LocalDockerExecutor(
+        runner=SubprocessCommandRunner(),
+        config=DockerExecutorConfig(
+            egress_network="rsi-egress",
+            protected_roots=protected_paths,
+        ),
+    )
+    source_repository = OrganismSourceRepository.for_docker(
+        store=artifact_store,
+        database=database,
+        scratch_root=paths.workspaces / "sources",
+        executor=executor,
+        solve_image=context.spec.image_digests["solve"],
+        limits=context.spec.resource_limits,
+    )
+    codex = CodexImprover(
+        backend=PythonCodexBackend(),
+        homes_root=paths.codex_homes,
+    )
+    evaluation_scratch = paths.workspaces / "evaluations"
+    evaluation_scratch.mkdir(parents=True, exist_ok=True)
+    protected_directories = (
+        paths.private_corpus,
+        paths.artifacts,
+        paths.codex_homes,
+        Path.cwd().resolve(),
+    )
+
+    def runtime_factory(
+        runtime_context: ExperimentContext,
+        experiment_id: int,
+    ) -> ProductionEvolutionRuntime:
+        ledger = SqliteBudgetLedger(
+            database=database,
+            experiment_id=experiment_id,
+            phase="meta",
+            provider="openai",
+        )
+        improver = BudgetedImprover(
+            ledger=ledger,
+            improver=codex,
+            spec=runtime_context.spec,
+            api_key=api_key,
+        )
+        return ProductionEvolutionRuntime(
+            database=database,
+            experiment_id=experiment_id,
+            spec=runtime_context.spec,
+            max_usd=runtime_context.max_usd,
+            manifest_hash=runtime_context.manifest_hash,
+            source_repository=source_repository,
+            improver=improver,
+            executor=executor,
+            artifact_store=artifact_store,
+            corpus_root=paths.private_corpus / "full",
+            scratch_root=evaluation_scratch,
+            protected_roots=protected_directories,
+            openai_api_key=api_key,
+        )
+
+    return ExperimentApplication(
+        database=database,
+        controller=EvolutionController(database),
+        source_repository=source_repository,
+        runtime_factory=runtime_factory,
+    )
+
+
+def create_cli(
+    *,
+    application_factory: ApplicationFactory = production_application,
+    api_key_reader: Callable[[], str] = _read_api_key,
+) -> typer.Typer:
+    """Build an isolated CLI instance with injectable no-spend application seams."""
+
+    cli = typer.Typer(
+        name="rsi",
+        help="Local, auditable evolution of compact coding-agent organisms.",
+        no_args_is_help=True,
+    )
+    corpus = typer.Typer(help="Verify and manage sealed task corpora.", no_args_is_help=True)
+    cli.add_typer(corpus, name="corpus")
+
+    @cli.callback()
+    def dependencies(context: typer.Context) -> None:
+        context.obj = _CliDependencies(
+            application_factory=application_factory,
+            api_key_reader=api_key_reader,
+        )
+
+    cli.command()(doctor)
+    corpus.command("verify")(corpus_verify)
+    cli.command()(baseline)
+    cli.command()(evolve)
+    cli.command()(resume)
+    cli.command()(audit)
+    cli.command("inspect")(inspect_command)
+    cli.command()(report)
+    return cli
 
 
 def main() -> None:

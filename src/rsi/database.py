@@ -378,6 +378,142 @@ class Database:
                 )
             return organism_id
 
+    def baseline_organism_id(self, experiment_id: int) -> int | None:
+        """Return the experiment's sole original organism, if one exists."""
+
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id FROM organisms
+                WHERE experiment_id = ? AND parent_id IS NULL
+                ORDER BY id
+                """,
+                (experiment_id,),
+            ).fetchall()
+        if len(rows) > 1:
+            raise ValueError("experiment has more than one original baseline")
+        return None if not rows else int(rows[0]["id"])
+
+    def create_pending_baseline_organism(
+        self,
+        *,
+        experiment_id: int,
+        source_hash: str,
+        source_artifact_size_bytes: int,
+        source_artifact_relative_path: str,
+    ) -> int:
+        """Persist an ineligible baseline identity before development evaluation."""
+
+        timestamp = _now()
+        with self.connect() as connection, connection:
+            source_path = self._validated_artifact_metadata(
+                digest=source_hash,
+                kind="organism-source",
+                size_bytes=source_artifact_size_bytes,
+                relative_path=source_artifact_relative_path,
+            )
+            self._register_artifact_tx(
+                connection,
+                digest=source_hash,
+                kind="organism-source",
+                size_bytes=source_artifact_size_bytes,
+                relative_path=source_path,
+                timestamp=timestamp,
+            )
+            rows = connection.execute(
+                """
+                SELECT id, source_hash FROM organisms
+                WHERE experiment_id = ? AND parent_id IS NULL
+                ORDER BY id
+                """,
+                (experiment_id,),
+            ).fetchall()
+            if rows:
+                if len(rows) != 1 or str(rows[0]["source_hash"]) != source_hash:
+                    raise ValueError("experiment baseline identity differs on replay")
+                return int(rows[0]["id"])
+            cursor = connection.execute(
+                """
+                INSERT INTO organisms(
+                    experiment_id, source_hash, parent_id, state,
+                    archive_member, parent_eligible, development_score_json,
+                    source_artifact_digest, created_at
+                ) VALUES (?, ?, NULL, 'proposed', 0, 0, NULL, ?, ?)
+                """,
+                (experiment_id, source_hash, source_hash, timestamp),
+            )
+            organism_id = self._last_id(cursor)
+            connection.execute(
+                """
+                INSERT INTO state_transitions(
+                    organism_id, from_state, to_state, reason, created_at
+                ) VALUES (?, NULL, 'proposed', 'baseline created', ?)
+                """,
+                (organism_id, timestamp),
+            )
+            return organism_id
+
+    def complete_baseline_organism(
+        self,
+        organism_id: int,
+        development_score: ScoreVector,
+    ) -> None:
+        """Atomically archive and enable a baseline after its complete aggregate."""
+
+        score_json = development_score.model_dump_json()
+        timestamp = _now()
+        with self.connect() as connection, connection:
+            row = connection.execute(
+                """
+                SELECT parent_id, state, archive_member, parent_eligible,
+                       development_score_json
+                FROM organisms WHERE id = ?
+                """,
+                (organism_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"organism does not exist: {organism_id}")
+            if row["parent_id"] is not None:
+                raise ValueError("only an original baseline can use baseline completion")
+            if str(row["state"]) == "archived":
+                if (
+                    row["development_score_json"] != score_json
+                    or int(row["archive_member"]) != 1
+                    or int(row["parent_eligible"]) != 1
+                ):
+                    raise ValueError("completed baseline differs on replay")
+                return
+            if (
+                str(row["state"]) != "proposed"
+                or row["development_score_json"] is not None
+                or int(row["archive_member"]) != 0
+                or int(row["parent_eligible"]) != 0
+            ):
+                raise ValueError("baseline is not pending development evaluation")
+            connection.execute(
+                """
+                UPDATE organisms
+                SET state = 'archived', archive_member = 1, parent_eligible = 1,
+                    development_score_json = ?
+                WHERE id = ?
+                """,
+                (score_json, organism_id),
+            )
+            transitions = (
+                ("proposed", "validated", "baseline contracts passed"),
+                ("validated", "screened", "baseline development evaluation complete"),
+                ("screened", "archived", "baseline archived"),
+            )
+            for from_state, to_state, reason in transitions:
+                connection.execute(
+                    """
+                    INSERT INTO state_transitions(
+                        organism_id, from_state, to_state, reason, created_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (organism_id, from_state, to_state, reason, timestamp),
+                )
+
     def create_or_get_mutation(
         self,
         *,

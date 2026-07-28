@@ -11,11 +11,14 @@ from pydantic import AnyHttpUrl
 from typer.testing import CliRunner
 
 from rsi.budget import TokenUsage
-from rsi.cli import app
+from rsi.cli import app, create_cli, production_application
 from rsi.database import Database
+from rsi.evolution import IterationResult
 from rsi.models import ExperimentSpec, PricingSnapshot, ResourceLimits, ScoreVector
 from rsi.operator import (
+    ExperimentContext,
     OperatorValidationError,
+    preflight_audit,
     preflight_evolve,
     preflight_resume,
 )
@@ -497,3 +500,309 @@ def test_audit_rejects_candidate_outside_requested_experiment(
 
     assert result.exit_code == 2
     assert "does not belong to experiment" in result.stderr
+
+
+class RecordingApplication:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int | None]] = []
+        self.error: Exception | None = None
+        self.result_status = "applied"
+
+    def baseline(self, context: ExperimentContext) -> int:
+        self._raise_if_needed()
+        self.calls.append(("baseline", context.experiment_id))
+        return 41
+
+    def evolve(
+        self,
+        context: ExperimentContext,
+        *,
+        iterations: int,
+    ) -> tuple[IterationResult, ...]:
+        self._raise_if_needed()
+        self.calls.append(("evolve", iterations))
+        return (
+            IterationResult(
+                mutation_id=7,
+                organism_id=9,
+                status=self.result_status,
+            ),
+        )
+
+    def resume(self, context: ExperimentContext) -> IterationResult:
+        self._raise_if_needed()
+        self.calls.append(("resume", context.experiment_id))
+        return IterationResult(
+            mutation_id=7,
+            organism_id=9,
+            status=self.result_status,
+        )
+
+    def audit(self, context: ExperimentContext, *, candidate_id: int) -> None:
+        self._raise_if_needed()
+        self.calls.append(("audit", candidate_id))
+
+    def _raise_if_needed(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+
+def _context(
+    *,
+    experiment_id: int | None,
+    status: str,
+) -> ExperimentContext:
+    spec = _spec()
+    manifest = spec.canonical_json(max_usd=Decimal("5"))
+    return ExperimentContext(
+        experiment_id=experiment_id,
+        status=status,
+        spec=spec,
+        max_usd=Decimal("5"),
+        manifest_hash=hashlib.sha256(manifest.encode()).hexdigest(),
+        manifest_json=manifest,
+    )
+
+
+def test_injected_cli_executes_all_paid_lifecycle_commands_after_doctor_and_key_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    application = RecordingApplication()
+    events: list[str] = []
+    created_with: list[tuple[ExperimentContext, str]] = []
+
+    def factory(
+        paths: RuntimePaths,
+        context: ExperimentContext,
+        api_key: str,
+    ) -> RecordingApplication:
+        assert paths.root == (tmp_path / "runtime").resolve()
+        events.append("factory")
+        created_with.append((context, api_key))
+        return application
+
+    def read_key() -> str:
+        events.append("key")
+        return "sk-environment-only"
+
+    cli = create_cli(application_factory=factory, api_key_reader=read_key)
+    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths: events.append("doctor"))
+    monkeypatch.setattr(
+        "rsi.cli.preflight_baseline",
+        lambda **_kwargs: _context(experiment_id=None, status="new"),
+    )
+    monkeypatch.setattr(
+        "rsi.cli.preflight_evolve",
+        lambda **_kwargs: _context(experiment_id=41, status="open"),
+    )
+    monkeypatch.setattr(
+        "rsi.cli.preflight_resume",
+        lambda **_kwargs: _context(experiment_id=41, status="open"),
+    )
+    monkeypatch.setattr(
+        "rsi.cli.preflight_audit",
+        lambda **_kwargs: _context(experiment_id=41, status="closed"),
+    )
+    spec = tmp_path / "spec.json"
+    spec.write_text(_spec().model_dump_json(), encoding="utf-8")
+    Database(tmp_path / "runtime" / "results.sqlite").migrate()
+    root_arguments = ["--max-usd", "5", "--data-root", str(tmp_path / "runtime")]
+
+    results = (
+        runner.invoke(cli, ["baseline", "--spec", str(spec), *root_arguments]),
+        runner.invoke(
+            cli,
+            [
+                "evolve",
+                "--experiment",
+                "41",
+                "--iterations",
+                "1",
+                *root_arguments,
+            ],
+        ),
+        runner.invoke(cli, ["resume", "--experiment", "41", *root_arguments]),
+        runner.invoke(
+            cli,
+            [
+                "audit",
+                "--experiment",
+                "41",
+                "--candidate",
+                "9",
+                *root_arguments,
+            ],
+        ),
+    )
+
+    assert [result.exit_code for result in results] == [0, 0, 0, 0]
+    assert application.calls == [
+        ("baseline", None),
+        ("evolve", 1),
+        ("resume", 41),
+        ("audit", 9),
+    ]
+    assert events == ["doctor", "key", "factory"] * 4
+    assert [api_key for _context_value, api_key in created_with] == ["sk-environment-only"] * 4
+    output = "".join(result.output for result in results)
+    assert "experiment=41" in output
+    assert "mutation=7 status=applied" in output
+    assert "audit candidate=9 status=complete" in output
+    assert "sk-environment-only" not in output
+
+
+def test_paid_cli_failure_is_nonzero_and_never_echoes_secret_exception_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    application = RecordingApplication()
+    application.error = RuntimeError("upstream rejected sk-secret-material")
+    cli = create_cli(
+        application_factory=lambda _paths, _context_value, _key: application,
+        api_key_reader=lambda: "sk-secret-material",
+    )
+    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths: None)
+    monkeypatch.setattr(
+        "rsi.cli.preflight_resume",
+        lambda **_kwargs: _context(experiment_id=41, status="open"),
+    )
+    Database(tmp_path / "runtime" / "results.sqlite").migrate()
+
+    result = runner.invoke(
+        cli,
+        [
+            "resume",
+            "--experiment",
+            "41",
+            "--max-usd",
+            "5",
+            "--data-root",
+            str(tmp_path / "runtime"),
+        ],
+    )
+
+    assert result.exit_code == 3
+    assert "resume execution failed: RuntimeError" in result.stderr
+    assert "sk-secret-material" not in result.output
+
+
+def test_paid_cli_persisted_fail_closed_status_exits_nonzero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    application = RecordingApplication()
+    application.result_status = "tampered"
+    cli = create_cli(
+        application_factory=lambda _paths, _context_value, _key: application,
+        api_key_reader=lambda: "sk-memory-only",
+    )
+    monkeypatch.setattr("rsi.cli._require_paid_system", lambda _paths: None)
+    monkeypatch.setattr(
+        "rsi.cli.preflight_resume",
+        lambda **_kwargs: _context(experiment_id=41, status="open"),
+    )
+    Database(tmp_path / "runtime" / "results.sqlite").migrate()
+
+    result = runner.invoke(
+        cli,
+        [
+            "resume",
+            "--experiment",
+            "41",
+            "--max-usd",
+            "5",
+            "--data-root",
+            str(tmp_path / "runtime"),
+        ],
+    )
+
+    assert result.exit_code == 3
+    assert "mutation=7 status=tampered" in result.stdout
+
+
+def test_complete_audit_replay_does_not_require_remaining_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_root = tmp_path / "runtime"
+    database, experiment_id = _persisted_experiment(data_root)
+    baseline_id = database.register_baseline_organism(
+        experiment_id=experiment_id,
+        source_hash="a" * 64,
+        source_artifact_size_bytes=1,
+        source_artifact_relative_path=f"sources/{'a' * 64}.tar",
+        development_score=_score(),
+    )
+    candidate_id = database.create_organism(
+        experiment_id,
+        "b" * 64,
+        baseline_id,
+        "promoted",
+    )
+    for organism_id in (baseline_id, candidate_id):
+        for task_id in _spec().task_ids["audit"]:
+            evaluation_id = database.create_or_get_evaluation(
+                experiment_id=experiment_id,
+                organism_id=organism_id,
+                task_id=task_id,
+                split="audit",
+                repetition=0,
+                purpose="audit",
+                case_set="hidden",
+            )
+            database.start_evaluation(evaluation_id)
+            digest = hashlib.sha256(f"{organism_id}:{task_id}".encode()).hexdigest()
+            database.finish_evaluation(
+                evaluation_id,
+                status="valid",
+                score=ScoreVector(
+                    successful_runs=1,
+                    total_runs=1,
+                    invalid_runs=0,
+                    task_passes={task_id: True},
+                    usd_cost=Decimal("0.01"),
+                    wall_seconds=0.1,
+                ),
+                artifact_digest=digest,
+                artifact_kind="evaluation-result",
+                artifact_size_bytes=1,
+                artifact_relative_path=f"evaluations/{digest}.json",
+                detail="complete audit fixture",
+            )
+    with database.connect() as connection, connection:
+        connection.execute(
+            "UPDATE experiments SET status = 'closed' WHERE id = ?",
+            (experiment_id,),
+        )
+    monkeypatch.setattr("rsi.operator._require_corpus_matches", lambda *_: None)
+
+    def reject_budget_check(*_args: object) -> None:
+        raise AssertionError("completed audit replay must not check remaining budget")
+
+    monkeypatch.setattr("rsi.operator._require_budget_remaining", reject_budget_check)
+
+    context = preflight_audit(
+        database=database,
+        paths=RuntimePaths.from_root(data_root),
+        experiment_id=experiment_id,
+        candidate_id=candidate_id,
+        max_usd=Decimal("5"),
+    )
+
+    assert context.status == "closed"
+
+
+def test_production_application_factory_composes_real_components_without_work(
+    tmp_path: Path,
+) -> None:
+    paths = RuntimePaths.from_root(tmp_path / "runtime")
+    paths.initialize(project_root=Path.cwd())
+    context = _context(experiment_id=None, status="new")
+
+    application = production_application(paths, context, "sk-in-memory-only")
+
+    assert application.database.path == paths.database
+    assert application.source_repository.__class__.__name__ == "OrganismSourceRepository"
+    assert application.controller.__class__.__name__ == "EvolutionController"
+    assert "sk-in-memory-only" not in repr(application)

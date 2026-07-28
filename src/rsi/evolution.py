@@ -232,6 +232,90 @@ class EvolutionController:
             raise RuntimeError("mutation disappeared after persistence update")
         return self._result(persisted)
 
+    def evaluate_baseline(
+        self,
+        *,
+        experiment_id: int,
+        organism_id: int,
+        runtime: EvolutionRuntime,
+    ) -> None:
+        """Evaluate and enable the pending original baseline idempotently."""
+
+        spec = self._experiment_spec(experiment_id)
+        expected = self._create_evaluation_plan(
+            experiment_id=experiment_id,
+            organism_id=organism_id,
+            task_ids=spec.task_ids["development"],
+            split="development",
+            repetitions=spec.development_repetitions,
+            purpose="development",
+            case_set="hidden",
+        )
+        source_hash = self.database.organism_source_hash(organism_id)
+        records = self._execute_evaluation_plan(
+            runtime=runtime,
+            organism_id=organism_id,
+            source_hash=source_hash,
+            expected=expected,
+            split="development",
+            purpose="development",
+            case_set="hidden",
+        )
+        aggregate = self._aggregate_score(
+            records,
+            task_ids=spec.task_ids["development"],
+            repetitions=spec.development_repetitions,
+        )
+        self.database.complete_baseline_organism(organism_id, aggregate)
+
+    def run_audit(
+        self,
+        *,
+        experiment_id: int,
+        baseline_id: int,
+        candidate_id: int,
+        runtime: EvolutionRuntime,
+    ) -> None:
+        """Evaluate the frozen baseline/candidate audit pair without state changes."""
+
+        spec = self._experiment_spec(experiment_id)
+        baseline_expected = self._create_evaluation_plan(
+            experiment_id=experiment_id,
+            organism_id=baseline_id,
+            task_ids=spec.task_ids["audit"],
+            split="audit",
+            repetitions=1,
+            purpose="audit",
+            case_set="hidden",
+        )
+        candidate_expected = self._create_evaluation_plan(
+            experiment_id=experiment_id,
+            organism_id=candidate_id,
+            task_ids=spec.task_ids["audit"],
+            split="audit",
+            repetitions=1,
+            purpose="audit",
+            case_set="hidden",
+        )
+        self._execute_evaluation_plan(
+            runtime=runtime,
+            organism_id=baseline_id,
+            source_hash=self.database.organism_source_hash(baseline_id),
+            expected=baseline_expected,
+            split="audit",
+            purpose="audit",
+            case_set="hidden",
+        )
+        self._execute_evaluation_plan(
+            runtime=runtime,
+            organism_id=candidate_id,
+            source_hash=self.database.organism_source_hash(candidate_id),
+            expected=candidate_expected,
+            split="audit",
+            purpose="audit",
+            case_set="hidden",
+        )
+
     def _advance(
         self,
         mutation_id: int,

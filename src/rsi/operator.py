@@ -9,7 +9,7 @@ import sqlite3
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from pydantic import ValidationError
 
@@ -23,10 +23,14 @@ from rsi.models import ExperimentSpec, PromotionDecision, ScoreVector, TaskSplit
 from rsi.paths import RuntimePaths
 from rsi.reporting import (
     CausalReplaySummary,
+    EvaluationEvidence,
     EvaluationSummary,
     FailureSummary,
     LineageNode,
+    ModelCallEvidence,
+    MutationEvidence,
     ReportData,
+    TransitionEvidence,
 )
 
 
@@ -181,7 +185,12 @@ def preflight_audit(
         )
     if str(candidate["state"]) != "promoted":
         raise OperatorValidationError("audit candidate must be frozen in promoted state")
-    _require_budget_remaining(database, context)
+    if not _audit_plan_is_complete(
+        database,
+        context,
+        candidate_id=candidate_id,
+    ):
+        _require_budget_remaining(database, context)
     _require_corpus_matches(context.spec, paths)
     return context
 
@@ -301,17 +310,22 @@ def inspection(database: Database, experiment_id: int | None) -> dict[str, objec
         mutations = connection.execute(
             """
             SELECT id, organism_id, parent_id, hypothesis, stage, status,
-                   iteration, idempotency_key, created_at
+                   iteration, idempotency_key, proposal_json,
+                   selection_json, validation_json, created_at
             FROM mutations WHERE experiment_id = ? ORDER BY id
             """,
             (experiment_id,),
         ).fetchall()
         evaluations = connection.execute(
             """
-            SELECT id, organism_id, task_id, split, repetition, purpose,
-                   case_set, status, score_json, artifact_digest, detail,
-                   created_at, updated_at
-            FROM evaluations WHERE experiment_id = ? ORDER BY id
+            SELECT e.id, e.organism_id, e.task_id, e.split, e.repetition,
+                   e.purpose, e.case_set, e.status, e.score_json,
+                   e.artifact_digest, e.detail, e.created_at, e.updated_at,
+                   a.kind AS artifact_kind, a.size_bytes AS artifact_size_bytes,
+                   a.relative_path AS artifact_relative_path
+            FROM evaluations AS e
+            LEFT JOIN artifacts AS a ON a.digest = e.artifact_digest
+            WHERE e.experiment_id = ? ORDER BY e.id
             """,
             (experiment_id,),
         ).fetchall()
@@ -396,7 +410,13 @@ def inspection(database: Database, experiment_id: int | None) -> dict[str, objec
         "experiment_transitions": [_row_dict(row) for row in experiment_transitions],
         "model_calls": [_row_dict(row) for row in model_calls],
         "mutation_transitions": [_row_dict(row) for row in mutation_transitions],
-        "mutations": [_row_dict(row) for row in mutations],
+        "mutations": [
+            _row_dict(
+                row,
+                json_fields=("proposal_json", "selection_json", "validation_json"),
+            )
+            for row in mutations
+        ],
         "organisms": [
             _row_dict(
                 row,
@@ -440,10 +460,73 @@ def build_report(
         ).fetchall()
         evaluations = connection.execute(
             """
-            SELECT organism_id, split, status, score_json, task_id,
-                   repetition, detail
-            FROM evaluations WHERE experiment_id = ?
-            ORDER BY organism_id, split, task_id, repetition
+            SELECT e.id, e.organism_id, e.split, e.status, e.score_json,
+                   e.task_id, e.repetition, e.purpose, e.case_set,
+                   e.artifact_digest, e.detail,
+                   a.kind AS artifact_kind, a.size_bytes AS artifact_size_bytes,
+                   a.relative_path AS artifact_relative_path
+            FROM evaluations AS e
+            LEFT JOIN artifacts AS a ON a.digest = e.artifact_digest
+            WHERE e.experiment_id = ?
+            ORDER BY e.organism_id, e.split, e.purpose, e.case_set,
+                     e.task_id, e.repetition
+            """,
+            (experiment_id,),
+        ).fetchall()
+        mutation_evidence_rows = connection.execute(
+            """
+            SELECT id, proposal_json, selection_json, validation_json
+            FROM mutations WHERE experiment_id = ? ORDER BY id
+            """,
+            (experiment_id,),
+        ).fetchall()
+        model_call_rows = connection.execute(
+            """
+            SELECT id, organism_id, phase, provider, model, input_tokens,
+                   cached_input_tokens, output_tokens, reserved_usd, actual_usd,
+                   status, idempotency_key, response_artifact_digest
+            FROM model_calls WHERE experiment_id = ? ORDER BY id
+            """,
+            (experiment_id,),
+        ).fetchall()
+        experiment_transition_rows = connection.execute(
+            """
+            SELECT experiment_id AS subject_id, from_status AS from_value,
+                   to_status AS to_value, detail
+            FROM experiment_transitions
+            WHERE experiment_id = ? ORDER BY id
+            """,
+            (experiment_id,),
+        ).fetchall()
+        organism_transition_rows = connection.execute(
+            """
+            SELECT t.organism_id AS subject_id, t.from_state AS from_value,
+                   t.to_state AS to_value, t.reason AS detail
+            FROM state_transitions AS t
+            JOIN organisms AS o ON o.id = t.organism_id
+            WHERE o.experiment_id = ? ORDER BY t.id
+            """,
+            (experiment_id,),
+        ).fetchall()
+        mutation_transition_rows = connection.execute(
+            """
+            SELECT t.mutation_id AS subject_id,
+                   t.from_stage || ':' || t.from_status AS from_value,
+                   t.to_stage || ':' || t.to_status AS to_value,
+                   t.reason AS detail
+            FROM mutation_transitions AS t
+            JOIN mutations AS m ON m.id = t.mutation_id
+            WHERE m.experiment_id = ? ORDER BY t.id
+            """,
+            (experiment_id,),
+        ).fetchall()
+        evaluation_transition_rows = connection.execute(
+            """
+            SELECT t.evaluation_id AS subject_id, t.from_status AS from_value,
+                   t.to_status AS to_value, t.detail
+            FROM evaluation_transitions AS t
+            JOIN evaluations AS e ON e.id = t.evaluation_id
+            WHERE e.experiment_id = ? ORDER BY t.id
             """,
             (experiment_id,),
         ).fetchall()
@@ -511,10 +594,46 @@ def build_report(
             persisted_score = _score(str(row["development_score_json"]))
             score_by_organism[organism_id] = persisted_score
 
+    grouped_evaluations: dict[tuple[int, str, str, str], list[sqlite3.Row]] = {}
+    failures = [
+        FailureSummary(
+            phase=str(row["stage"]),
+            code=str(row["status"]),
+            detail=str(row["detail"]),
+        )
+        for row in mutation_failures
+    ]
+    for row in evaluations:
+        status = str(row["status"])
+        if row["score_json"] is None:
+            if status not in {"pending", "running"}:
+                failures.append(
+                    FailureSummary(
+                        phase=str(row["split"]),
+                        code=status,
+                        detail=(
+                            str(row["detail"])
+                            if row["detail"] is not None
+                            else (
+                                f"task {row['task_id']} repetition {row['repetition']} "
+                                "has no valid score"
+                            )
+                        ),
+                    )
+                )
+            continue
+        key = (
+            int(row["organism_id"]),
+            str(row["split"]),
+            str(row["purpose"]),
+            str(row["case_set"]),
+        )
+        grouped_evaluations.setdefault(key, []).append(row)
+
     explicit_development = {
-        int(row["organism_id"])
-        for row in evaluations
-        if str(row["split"]) == "development" and row["score_json"] is not None
+        organism_id
+        for organism_id, split, purpose, case_set in grouped_evaluations
+        if (split, purpose, case_set) == ("development", "development", "hidden")
     }
     for row in organisms:
         organism_id = int(row["id"])
@@ -535,43 +654,35 @@ def build_report(
         int(row["id"]): (None if row["parent_id"] is None else int(row["parent_id"]))
         for row in organisms
     }
-    failures = [
-        FailureSummary(
-            phase=str(row["stage"]),
-            code=str(row["status"]),
-            detail=str(row["detail"]),
-        )
-        for row in mutation_failures
+    baseline_ids = [
+        organism_id for organism_id, parent_id in organism_parent.items() if parent_id is None
     ]
-    for row in evaluations:
-        status = str(row["status"])
-        if row["score_json"] is None:
-            if status not in {"pending", "running"}:
-                failures.append(
-                    FailureSummary(
-                        phase=str(row["split"]),
-                        code=status,
-                        detail=str(row["detail"])
-                        if row["detail"] is not None
-                        else (
-                            f"task {row['task_id']} repetition {row['repetition']} "
-                            "has no valid score"
-                        ),
-                    )
-                )
-            continue
-        organism_id = int(row["organism_id"])
-        score = _score(str(row["score_json"]))
-        parent_id = organism_parent.get(organism_id)
-        split = str(row["split"])
+    if len(baseline_ids) != 1:
+        raise OperatorValidationError("report requires exactly one original baseline")
+    baseline_id = baseline_ids[0]
+    aggregate_by_group = {
+        key: _aggregate_evaluation_rows(rows) for key, rows in grouped_evaluations.items()
+    }
+    for key in sorted(aggregate_by_group):
+        organism_id, split, purpose, case_set = key
         if split not in {"development", "promotion", "audit"}:
             raise OperatorValidationError(f"persisted evaluation split is invalid: {split}")
+        peer_id = (
+            baseline_id
+            if split == "audit" and organism_id != baseline_id
+            else organism_parent.get(organism_id)
+        )
+        peer_score = (
+            aggregate_by_group.get((peer_id, split, purpose, case_set))
+            if peer_id is not None
+            else None
+        )
         summaries.append(
             _evaluation_summary(
                 organism_id=organism_id,
                 split=cast(TaskSplit, split),
-                score=score,
-                parent_score=score_by_organism.get(parent_id) if parent_id else None,
+                score=aggregate_by_group[key],
+                parent_score=peer_score,
             )
         )
 
@@ -587,6 +698,89 @@ def build_report(
         for row in replay_observations
     ]
     quoted_root = shlex.quote(str(data_root))
+    mutation_evidence = tuple(
+        MutationEvidence(
+            mutation_id=int(row["id"]),
+            proposal=_json_object(row["proposal_json"], field="proposal_json"),
+            selection=_json_object(row["selection_json"], field="selection_json"),
+            validation=(
+                None
+                if row["validation_json"] is None
+                else _json_object(row["validation_json"], field="validation_json")
+            ),
+        )
+        for row in mutation_evidence_rows
+    )
+    evaluation_evidence = tuple(
+        EvaluationEvidence(
+            evaluation_id=int(row["id"]),
+            organism_id=int(row["organism_id"]),
+            task_id=str(row["task_id"]),
+            split=cast(TaskSplit, str(row["split"])),
+            repetition=int(row["repetition"]),
+            purpose=cast(
+                Literal["development", "promotion", "replay", "audit"],
+                str(row["purpose"]),
+            ),
+            case_set=cast(Literal["hidden", "reserved"], str(row["case_set"])),
+            status=str(row["status"]),
+            artifact_digest=(
+                None if row["artifact_digest"] is None else str(row["artifact_digest"])
+            ),
+            artifact_kind=None if row["artifact_kind"] is None else str(row["artifact_kind"]),
+            artifact_size_bytes=(
+                None if row["artifact_size_bytes"] is None else int(row["artifact_size_bytes"])
+            ),
+            artifact_relative_path=(
+                None
+                if row["artifact_relative_path"] is None
+                else str(row["artifact_relative_path"])
+            ),
+        )
+        for row in evaluations
+    )
+    model_calls = tuple(
+        ModelCallEvidence(
+            call_id=int(row["id"]),
+            organism_id=None if row["organism_id"] is None else int(row["organism_id"]),
+            phase=str(row["phase"]),
+            provider=str(row["provider"]),
+            model=str(row["model"]),
+            input_tokens=int(row["input_tokens"]),
+            cached_input_tokens=int(row["cached_input_tokens"]),
+            output_tokens=int(row["output_tokens"]),
+            reserved_usd=Decimal(str(row["reserved_usd"])),
+            actual_usd=(None if row["actual_usd"] is None else Decimal(str(row["actual_usd"]))),
+            status=str(row["status"]),
+            idempotency_key=str(row["idempotency_key"]),
+            response_artifact_digest=(
+                None
+                if row["response_artifact_digest"] is None
+                else str(row["response_artifact_digest"])
+            ),
+        )
+        for row in model_call_rows
+    )
+    transition_groups = (
+        ("experiment", experiment_transition_rows),
+        ("organism", organism_transition_rows),
+        ("mutation", mutation_transition_rows),
+        ("evaluation", evaluation_transition_rows),
+    )
+    transitions = tuple(
+        TransitionEvidence(
+            category=cast(
+                Literal["experiment", "organism", "mutation", "evaluation"],
+                category,
+            ),
+            subject_id=int(row["subject_id"]),
+            from_value=None if row["from_value"] is None else str(row["from_value"]),
+            to_value=str(row["to_value"]),
+            detail=str(row["detail"]),
+        )
+        for category, rows in transition_groups
+        for row in rows
+    )
     return ReportData(
         experiment_id=experiment_id,
         manifest_hash=manifest_hash,
@@ -600,6 +794,10 @@ def build_report(
             f"rsi inspect --experiment {experiment_id} --data-root {quoted_root}",
             f"rsi report --experiment {experiment_id} --data-root {quoted_root}",
         ),
+        mutations=mutation_evidence,
+        evaluation_evidence=evaluation_evidence,
+        model_calls=model_calls,
+        transitions=transitions,
     )
 
 
@@ -650,6 +848,54 @@ def _require_budget_remaining(database: Database, context: ExperimentContext) ->
         )
 
 
+def _audit_plan_is_complete(
+    database: Database,
+    context: ExperimentContext,
+    *,
+    candidate_id: int,
+) -> bool:
+    if context.experiment_id is None:
+        return False
+    with database.connect() as connection:
+        baseline_rows = connection.execute(
+            """
+            SELECT id FROM organisms
+            WHERE experiment_id = ? AND parent_id IS NULL
+            ORDER BY id
+            """,
+            (context.experiment_id,),
+        ).fetchall()
+        if len(baseline_rows) != 1:
+            return False
+        baseline_id = int(baseline_rows[0]["id"])
+        rows = connection.execute(
+            """
+            SELECT organism_id, task_id, repetition, status,
+                   score_json, artifact_digest
+            FROM evaluations
+            WHERE experiment_id = ?
+              AND organism_id IN (?, ?)
+              AND split = 'audit' AND purpose = 'audit' AND case_set = 'hidden'
+            ORDER BY organism_id, task_id, repetition
+            """,
+            (context.experiment_id, baseline_id, candidate_id),
+        ).fetchall()
+    expected = {
+        (organism_id, task_id, 0)
+        for organism_id in (baseline_id, candidate_id)
+        for task_id in context.spec.task_ids["audit"]
+    }
+    actual = {
+        (int(row["organism_id"]), str(row["task_id"]), int(row["repetition"])) for row in rows
+    }
+    return actual == expected and all(
+        str(row["status"]) == "valid"
+        and row["score_json"] is not None
+        and row["artifact_digest"] is not None
+        for row in rows
+    )
+
+
 def _decimal(value: object, *, field: str, allow_zero: bool = False) -> Decimal:
     try:
         parsed = Decimal(str(value))
@@ -667,6 +913,40 @@ def _score(document: str) -> ScoreVector:
         return ScoreVector.model_validate_json(document)
     except ValidationError as error:
         raise OperatorValidationError("persisted score vector is invalid") from error
+
+
+def _aggregate_evaluation_rows(rows: list[sqlite3.Row]) -> ScoreVector:
+    scores = [_score(str(row["score_json"])) for row in rows]
+    task_ids = sorted({str(row["task_id"]) for row in rows})
+    return ScoreVector(
+        successful_runs=sum(score.successful_runs for score in scores),
+        total_runs=sum(score.total_runs for score in scores),
+        invalid_runs=sum(score.invalid_runs for score in scores),
+        task_passes={
+            task_id: (
+                sum(
+                    bool(score.task_passes[task_id])
+                    for row, score in zip(rows, scores, strict=True)
+                    if str(row["task_id"]) == task_id
+                )
+                * 2
+                >= sum(str(row["task_id"]) == task_id for row in rows)
+            )
+            for task_id in task_ids
+        },
+        usd_cost=sum((score.usd_cost for score in scores), Decimal(0)),
+        wall_seconds=sum(score.wall_seconds for score in scores),
+    )
+
+
+def _json_object(value: object, *, field: str) -> dict[str, object]:
+    try:
+        parsed = json.loads(str(value))
+    except json.JSONDecodeError as error:
+        raise OperatorValidationError(f"persisted {field} is malformed") from error
+    if not isinstance(parsed, dict):
+        raise OperatorValidationError(f"persisted {field} must be an object")
+    return cast(dict[str, object], parsed)
 
 
 def _evaluation_summary(

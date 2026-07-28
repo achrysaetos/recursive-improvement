@@ -58,6 +58,8 @@ include:
 
 - exact meta and candidate model IDs;
 - reasoning effort for each;
+- a positive frozen `meta_rollout_tokens` cap for each meta rollout, used for
+  its conservative token reservation;
 - positive iteration count;
 - resource ceilings;
 - a dated, sourced price snapshot for each exact model;
@@ -137,12 +139,13 @@ uv run rsi resume \
   --data-root /absolute/trusted/rsi-data
 ```
 
-V1 activation is intentionally limited to statically non-executable changes,
-such as comments and prompt-template body lines. The fixed reporter runs in the
-immutable solve image and never accepts coverage asserted by candidate code.
-Any changed executable Python line is therefore rejected as uncovered before
-development evaluation or archive progression. Operators must not treat v1 as
-supporting executable organism mutation.
+V1 never trusts coverage asserted by candidate code, and arbitrary executable
+Python changes remain rejected before development evaluation or archive
+progression. The sole executable exception is an approved integer transition
+of `OrganismConfig.max_output_chars`, which must be classified by the trusted
+host and pass the host-controlled activation probe described in the threat
+model. Non-executable changes such as comments and prompt-template body lines
+remain supported.
 
 ## 6. Inspect and report
 

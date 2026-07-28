@@ -286,24 +286,25 @@ class EvolutionController:
             candidate_id=candidate_id,
             task_ids=spec.task_ids["audit"],
         )
-        self._execute_evaluation_plan(
-            runtime=runtime,
-            organism_id=baseline_id,
-            source_hash=self.database.organism_source_hash(baseline_id),
-            expected=expected,
-            split="audit",
-            purpose="audit",
-            case_set="hidden",
-        )
-        self._execute_evaluation_plan(
-            runtime=runtime,
-            organism_id=candidate_id,
-            source_hash=self.database.organism_source_hash(candidate_id),
-            expected=expected,
-            split="audit",
-            purpose="audit",
-            case_set="hidden",
-        )
+        with self.database.audit_operation_lock(experiment_id):
+            self._execute_evaluation_plan(
+                runtime=runtime,
+                organism_id=baseline_id,
+                source_hash=self.database.organism_source_hash(baseline_id),
+                expected=expected,
+                split="audit",
+                purpose="audit",
+                case_set="hidden",
+            )
+            self._execute_evaluation_plan(
+                runtime=runtime,
+                organism_id=candidate_id,
+                source_hash=self.database.organism_source_hash(candidate_id),
+                expected=expected,
+                split="audit",
+                purpose="audit",
+                case_set="hidden",
+            )
 
     def _advance(
         self,

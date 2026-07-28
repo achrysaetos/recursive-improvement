@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -13,7 +15,7 @@ import pytest
 from pydantic import AnyHttpUrl
 
 from rsi.application import ExperimentApplication
-from rsi.database import Database
+from rsi.database import Database, OperationInProgress
 from rsi.evolution import (
     EvaluationOutcome,
     EvaluationRequest,
@@ -525,7 +527,7 @@ def test_concurrent_first_audits_atomically_freeze_one_candidate_pair(
     assert len(database.audit_evaluation_identities(experiment_id)) == 8
 
 
-def test_concurrent_same_pair_audit_claims_each_paid_identity_once(
+def test_delayed_same_pair_competitor_does_not_invalidate_live_audit_owner(
     tmp_path: Path,
 ) -> None:
     application, database, runtime, _ = _application(tmp_path)
@@ -542,43 +544,17 @@ def test_concurrent_same_pair_audit_claims_each_paid_identity_once(
             (experiment_id,),
         )
     context = replace(_context(experiment_id=experiment_id), status="closed")
-    original_records = application.controller._exact_evaluation_records
-    pending_snapshots = threading.Barrier(2)
+    original_evaluate = runtime.evaluate
+    owner_entered_runtime = threading.Event()
+    release_owner = threading.Event()
 
-    def synchronized_records(**values):  # type: ignore[no-untyped-def]
-        records = original_records(**values)
-        if (
-            values["purpose"] == "audit"
-            and values["organism_id"] == 1
-            and all(record.status == "pending" for record in records)
-        ):
-            pending_snapshots.wait(timeout=5)
-        return records
+    def blocking_evaluate(request: EvaluationRequest) -> EvaluationOutcome:
+        if request.purpose == "audit" and request.task_id == "audit-0":
+            owner_entered_runtime.set()
+            assert release_owner.wait(timeout=5)
+        return original_evaluate(request)
 
-    application.controller._exact_evaluation_records = (  # type: ignore[method-assign]
-        synchronized_records
-    )
-    original_claim = database.claim_evaluation
-    first_claimed = threading.Event()
-    competing_claim_seen = threading.Event()
-
-    def synchronized_claim(evaluation_id: int) -> str:
-        status = original_claim(evaluation_id)
-        with database.connect() as connection:
-            row = connection.execute(
-                "SELECT purpose, task_id FROM evaluations WHERE id = ?",
-                (evaluation_id,),
-            ).fetchone()
-        if row is not None and tuple(row) == ("audit", "audit-0"):
-            if status == "claimed":
-                first_claimed.set()
-                assert competing_claim_seen.wait(timeout=5)
-            elif status == "running":
-                assert first_claimed.wait(timeout=5)
-                competing_claim_seen.set()
-        return status
-
-    database.claim_evaluation = synchronized_claim  # type: ignore[method-assign]
+    runtime.evaluate = blocking_evaluate  # type: ignore[method-assign]
 
     def run() -> Exception | None:
         try:
@@ -588,13 +564,130 @@ def test_concurrent_same_pair_audit_claims_each_paid_identity_once(
         return None
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        outcomes = tuple(pool.map(lambda _index: run(), range(2)))
+        owner = pool.submit(run)
+        assert owner_entered_runtime.wait(timeout=5)
+        competitor = pool.submit(run)
+        competitor_outcome = competitor.result(timeout=5)
+        try:
+            with database.connect() as connection:
+                live_status = str(
+                    connection.execute(
+                        """
+                        SELECT status FROM evaluations
+                        WHERE experiment_id = ? AND organism_id = 1
+                          AND task_id = 'audit-0' AND purpose = 'audit'
+                        """,
+                        (experiment_id,),
+                    ).fetchone()["status"]
+                )
+        finally:
+            release_owner.set()
+        owner_outcome = owner.result(timeout=5)
 
-    assert sum(outcome is None for outcome in outcomes) == 1
-    rejection = next(outcome for outcome in outcomes if outcome is not None)
-    assert isinstance(rejection, IntegrityFailure)
-    assert first_claimed.is_set()
-    assert competing_claim_seen.is_set()
+    assert isinstance(competitor_outcome, RuntimeError)
+    assert "audit operation is already active" in str(competitor_outcome)
+    assert live_status == "running"
+    assert owner_outcome is None
     audit_requests = [request for request in runtime.requests if request.purpose == "audit"]
     assert len(audit_requests) == 8
     assert len({request.evaluation_id for request in audit_requests}) == 8
+    with database.connect() as connection:
+        statuses = connection.execute(
+            """
+            SELECT status FROM evaluations
+            WHERE experiment_id = ? AND purpose = 'audit'
+            ORDER BY id
+            """,
+            (experiment_id,),
+        ).fetchall()
+    assert [str(row["status"]) for row in statuses] == ["valid"] * 8
+
+
+def test_orphaned_running_audit_identity_remains_fail_closed_after_owner_crash(
+    tmp_path: Path,
+) -> None:
+    application, database, runtime, _ = _application(tmp_path)
+    experiment_id = application.baseline(_context())
+    candidate_id = database.create_organism(
+        experiment_id,
+        "7" * 64,
+        1,
+        "promoted",
+    )
+    with database.connect() as connection, connection:
+        connection.execute(
+            "UPDATE experiments SET status = 'closed' WHERE id = ?",
+            (experiment_id,),
+        )
+    context = replace(_context(experiment_id=experiment_id), status="closed")
+    database.freeze_audit_evaluation_plan(
+        experiment_id=experiment_id,
+        baseline_id=1,
+        candidate_id=candidate_id,
+        task_ids=AUDIT_TASKS,
+    )
+    with database.connect() as connection:
+        orphaned_id = int(
+            connection.execute(
+                """
+                SELECT id FROM evaluations
+                WHERE experiment_id = ? AND organism_id = 1
+                  AND task_id = 'audit-0' AND purpose = 'audit'
+                """,
+                (experiment_id,),
+            ).fetchone()["id"]
+        )
+    owner_script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from rsi.database import Database\n"
+        "database = Database(Path(sys.argv[1]))\n"
+        "with database.audit_operation_lock(int(sys.argv[2])):\n"
+        "    print(database.claim_evaluation(int(sys.argv[3])), flush=True)\n"
+        "    sys.stdin.buffer.read(1)\n"
+    )
+    owner = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            owner_script,
+            str(database.path),
+            str(experiment_id),
+            str(orphaned_id),
+        ],
+        cwd=Path.cwd(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert owner.stdout is not None
+        ready = owner.stdout.readline().strip()
+        if ready != "claimed":
+            assert owner.stderr is not None
+            pytest.fail(f"lock owner failed before ready: {owner.stderr.read()}")
+        with (
+            pytest.raises(OperationInProgress, match="already active"),
+            Database(database.path).audit_operation_lock(experiment_id),
+        ):
+            pass
+        owner.kill()
+        assert owner.wait(timeout=5) != 0
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=5)
+
+    with pytest.raises(IntegrityFailure, match="ambiguous after interruption"):
+        application.audit(context, candidate_id=candidate_id)
+
+    with database.connect() as connection:
+        status = str(
+            connection.execute(
+                "SELECT status FROM evaluations WHERE id = ?",
+                (orphaned_id,),
+            ).fetchone()["status"]
+        )
+    assert status == "invalid"
+    assert [request for request in runtime.requests if request.purpose == "audit"] == []

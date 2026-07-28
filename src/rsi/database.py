@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Iterator
@@ -27,6 +29,10 @@ class InvalidTransition(ValueError):
 
 class MigrationDrift(RuntimeError):
     """Raised when an already-applied numbered migration changed on disk."""
+
+
+class OperationInProgress(RuntimeError):
+    """Raised when another process owns a non-reentrant lifecycle operation."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1591,6 +1597,28 @@ class Database:
                     """,
                     (evaluation_id, timestamp),
                 )
+
+    @contextmanager
+    def audit_operation_lock(self, experiment_id: int) -> Iterator[None]:
+        """Claim terminal-audit execution across processes without a DB transaction."""
+
+        if type(experiment_id) is not int or experiment_id <= 0:
+            raise ValueError("experiment_id must be a positive strict integer")
+        lock_path = self.path.with_name(f".{self.path.name}.audit-{experiment_id}.lock")
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        acquired = False
+        try:
+            os.fchmod(descriptor, 0o600)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise OperationInProgress("audit operation is already active") from None
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
 
     def count_rows(self, table: str) -> int:
         if table not in self.table_names():

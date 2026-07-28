@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import shutil
 import tarfile
 import tempfile
@@ -50,6 +51,41 @@ class FilesystemArtifactStore:
             finally:
                 temporary.unlink(missing_ok=True)
         return StoredArtifact(digest=digest, size_bytes=len(archive), path=destination)
+
+    def put_bytes(self, data: bytes, *, suffix: str) -> StoredArtifact:
+        """Store exact evidence bytes under a normalized content-addressed filename."""
+
+        if not isinstance(data, bytes):
+            raise TypeError("artifact data must be bytes")
+        if re.fullmatch(r"\.[a-z0-9]+", suffix) is None:
+            raise ValueError("artifact suffix must be one lowercase extension")
+        digest = hashlib.sha256(data).hexdigest()
+        destination = self.root / "sha256" / digest[:2] / f"{digest}{suffix}"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.is_symlink():
+            raise UnsafeSnapshotError("stored artifact is a symlink")
+        if destination.exists():
+            existing = destination.read_bytes()
+            if hashlib.sha256(existing).hexdigest() != digest or existing != data:
+                raise UnsafeSnapshotError("stored artifact digest mismatch")
+        else:
+            fd, temporary_name = tempfile.mkstemp(prefix=f".{digest}.", dir=destination.parent)
+            temporary = Path(temporary_name)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                temporary.replace(destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+        media_type = "application/json" if suffix == ".json" else "application/octet-stream"
+        return StoredArtifact(
+            digest=digest,
+            size_bytes=len(data),
+            path=destination,
+            media_type=media_type,
+        )
 
     def materialize_tree(self, digest: str, destination: Path) -> None:
         if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):

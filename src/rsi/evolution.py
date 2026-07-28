@@ -45,6 +45,20 @@ class PreparedChild:
 
 
 @dataclass(frozen=True, slots=True)
+class ProposalRequest:
+    """Durable identity for one paid mutation proposal."""
+
+    mutation_id: int
+    experiment_id: int
+    parent_id: int
+    idempotency_key: str
+
+    @property
+    def call_id(self) -> str:
+        return f"{self.idempotency_key}:meta-proposal"
+
+
+@dataclass(frozen=True, slots=True)
 class EvaluationRequest:
     evaluation_id: int
     organism_id: int
@@ -81,7 +95,7 @@ class IterationResult:
 
 
 class EvolutionRuntime(Protocol):
-    def propose(self, parent_id: int) -> MutationProposal: ...
+    def propose(self, request: ProposalRequest) -> MutationProposal: ...
 
     def prepare(
         self,
@@ -229,7 +243,14 @@ class EvolutionController:
             parent_source_hash = self.database.organism_source_hash(mutation.parent_id)
 
             if mutation.stage == "proposing":
-                proposal = runtime.propose(mutation.parent_id)
+                proposal = runtime.propose(
+                    ProposalRequest(
+                        mutation_id=mutation.id,
+                        experiment_id=mutation.experiment_id,
+                        parent_id=mutation.parent_id,
+                        idempotency_key=mutation.idempotency_key,
+                    )
+                )
                 self.database.set_mutation_proposal(
                     mutation.id,
                     proposal_json=proposal.model_dump_json(),

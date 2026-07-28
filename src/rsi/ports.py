@@ -141,6 +141,9 @@ class ArtifactStore(Protocol):
     def put_tree(self, source: Path) -> StoredArtifact:
         """Archive a deterministic content-addressed source tree."""
 
+    def put_bytes(self, data: bytes, *, suffix: str) -> StoredArtifact:
+        """Persist exact content-addressed evidence bytes."""
+
     def materialize_tree(self, digest: str, destination: Path) -> None:
         """Materialize an archive into a new or empty destination."""
 

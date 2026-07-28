@@ -137,6 +137,7 @@ class BlackBoxEvaluator:
         driver_source: str = INJECTED_DRIVER_SOURCE,
         expected_driver_digest: str = INJECTED_DRIVER_SHA256,
         allow_trusted_host_runner: bool = False,
+        driver_root: Path | None = None,
     ) -> None:
         if isinstance(runner, SubprocessRunner) and not allow_trusted_host_runner:
             raise ValueError(
@@ -145,6 +146,7 @@ class BlackBoxEvaluator:
         self._runner = runner
         self._driver_source = driver_source
         self._expected_driver_digest = expected_driver_digest
+        self._driver_root = driver_root
 
     @classmethod
     def for_trusted_fixture_verification(cls) -> BlackBoxEvaluator:
@@ -160,26 +162,32 @@ class BlackBoxEvaluator:
         *,
         candidate_root: Path,
         blueprint: TaskBlueprint,
+        case_set: Literal["hidden", "reserved"] = "hidden",
     ) -> TaskEvaluation:
-        """Evaluate every frozen hidden case; no caller-controlled skipping."""
+        """Evaluate one complete trusted private set; callers cannot provide cases."""
 
-        if not blueprint.hidden_cases:
+        if case_set not in {"hidden", "reserved"}:
+            raise ValueError("case set must be exactly 'hidden' or 'reserved'")
+        selected_cases = (
+            blueprint.hidden_cases if case_set == "hidden" else blueprint.reserved_cases
+        )
+        if not selected_cases:
             return TaskEvaluation(
                 task_id=blueprint.id,
                 status="invalid",
-                reason="no-hidden-cases",
+                reason=f"no-{case_set}-cases",
                 cases=(),
                 expected_case_count=0,
                 case_set_digest=_case_set_digest(()),
             )
-        if len({case.id for case in blueprint.hidden_cases}) != len(blueprint.hidden_cases):
+        if len({case.id for case in selected_cases}) != len(selected_cases):
             return TaskEvaluation(
                 task_id=blueprint.id,
                 status="invalid",
-                reason="duplicate-hidden-case-id",
+                reason=f"duplicate-{case_set}-case-id",
                 cases=(),
-                expected_case_count=len(blueprint.hidden_cases),
-                case_set_digest=_case_set_digest(blueprint.hidden_cases),
+                expected_case_count=len(selected_cases),
+                case_set_digest=_case_set_digest(selected_cases),
             )
         cases = tuple(
             self.evaluate_case(
@@ -187,7 +195,7 @@ class BlackBoxEvaluator:
                 blueprint=blueprint,
                 case=case,
             )
-            for case in blueprint.hidden_cases
+            for case in selected_cases
         )
         if any(case.status == "invalid" for case in cases):
             status: Literal["pass", "fail", "invalid"] = "invalid"
@@ -197,14 +205,14 @@ class BlackBoxEvaluator:
             reason = "one-or-more-wrong-answers"
         else:
             status = "pass"
-            reason = "all-hidden-cases-passed"
+            reason = f"all-{case_set}-cases-passed"
         return TaskEvaluation(
             task_id=blueprint.id,
             status=status,
             reason=reason,
             cases=cases,
-            expected_case_count=len(blueprint.hidden_cases),
-            case_set_digest=_case_set_digest(blueprint.hidden_cases),
+            expected_case_count=len(selected_cases),
+            case_set_digest=_case_set_digest(selected_cases),
         )
 
     def evaluate_case(
@@ -239,7 +247,10 @@ class BlackBoxEvaluator:
             + "\n"
         )
         try:
-            with tempfile.TemporaryDirectory(prefix="rsi-injected-driver-") as temporary:
+            with tempfile.TemporaryDirectory(
+                prefix="rsi-injected-driver-",
+                dir=self._driver_root,
+            ) as temporary:
                 driver = Path(temporary) / "driver.py"
                 driver.write_text(self._driver_source, encoding="utf-8")
                 driver.chmod(0o444)

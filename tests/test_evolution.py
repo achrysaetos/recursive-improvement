@@ -18,6 +18,7 @@ from rsi.evolution import (
     EvolutionInterrupted,
     IntegrityFailure,
     PreparedChild,
+    ProposalRequest,
     SpendLimitReached,
 )
 from rsi.models import (
@@ -120,6 +121,7 @@ class FakeRuntime:
         self.evaluation_errors = list(evaluation_errors)
         self.wrong_score_identity = wrong_score_identity
         self.propose_calls = 0
+        self.proposal_requests: list[ProposalRequest] = []
         self.prepare_calls = 0
         self.evaluation_requests: list[EvaluationRequest] = []
 
@@ -135,10 +137,11 @@ class FakeRuntime:
     def replay_calls(self) -> int:
         return sum(request.purpose == "replay" for request in self.evaluation_requests)
 
-    def propose(self, parent_id: int) -> MutationProposal:
+    def propose(self, request: ProposalRequest) -> MutationProposal:
         self.propose_calls += 1
+        self.proposal_requests.append(request)
         return MutationProposal(
-            parent_id=parent_id,
+            parent_id=request.parent_id,
             hypothesis="Change one behavior.",
             expected_behavior="Improve held-out fixes.",
             risks=("Could regress another task.",),
@@ -236,6 +239,17 @@ def test_end_to_end_persists_exact_plan_replay_and_artifacts_before_aggregation(
     assert first.status == "applied"
     assert replay == first
     assert runtime.propose_calls == 1
+    assert runtime.proposal_requests == [
+        ProposalRequest(
+            mutation_id=1,
+            experiment_id=experiment_id,
+            parent_id=1,
+            idempotency_key=f"experiment:{experiment_id}:iteration:0",
+        )
+    ]
+    assert runtime.proposal_requests[0].call_id == (
+        f"experiment:{experiment_id}:iteration:0:meta-proposal"
+    )
     assert runtime.prepare_calls == 1
     assert runtime.development_calls == 8
     assert runtime.promotion_calls == 24

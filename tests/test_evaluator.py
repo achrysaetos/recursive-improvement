@@ -130,6 +130,48 @@ def test_all_gold_hidden_cases_pass_as_complete_tasks(tmp_path: Path) -> None:
         assert evaluation.passed is True
 
 
+@pytest.mark.parametrize("case_set", ["hidden", "reserved"])
+def test_evaluate_task_selects_only_the_named_private_case_set(
+    tmp_path: Path,
+    case_set: str,
+) -> None:
+    # Catches callers mixing replay cases into primary scoring or vice versa.
+    task = _materialized_csv_task(tmp_path)
+    blueprint = get_blueprint(task.id)
+    runner = CapturingOracleRunner()
+    evaluator = BlackBoxEvaluator(runner=runner)
+    expected_cases = blueprint.hidden_cases if case_set == "hidden" else blueprint.reserved_cases
+
+    evaluation = evaluator.evaluate_task(
+        candidate_root=task.gold_root,
+        blueprint=blueprint,
+        case_set=case_set,  # type: ignore[arg-type]
+    )
+
+    assert evaluation.status == "pass"
+    assert evaluation.expected_case_count == len(expected_cases)
+    assert tuple(json.loads(invocation.stdin)["id"] for invocation in runner.invocations) == tuple(
+        case.id for case in expected_cases
+    )
+
+
+def test_evaluate_task_rejects_arbitrary_case_set_before_running_candidate(
+    tmp_path: Path,
+) -> None:
+    # Catches an untrusted caller selecting cases or expected values.
+    task = _materialized_csv_task(tmp_path)
+    runner = CapturingOracleRunner()
+
+    with pytest.raises(ValueError, match="case set"):
+        BlackBoxEvaluator(runner=runner).evaluate_task(
+            candidate_root=task.gold_root,
+            blueprint=get_blueprint(task.id),
+            case_set="visible",  # type: ignore[arg-type]
+        )
+
+    assert runner.invocations == []
+
+
 def test_timeout_malformed_output_missing_artifact_and_driver_tampering_are_invalid(
     tmp_path: Path,
 ) -> None:

@@ -90,3 +90,54 @@ def test_put_tree_rejects_corrupt_existing_content_address(tmp_path: Path) -> No
 
     with pytest.raises(UnsafeSnapshotError, match="digest"):
         store.put_tree(source)
+
+
+def test_byte_artifact_is_deterministic_content_addressed_and_stores_actual_bytes(
+    tmp_path: Path,
+) -> None:
+    # Catches evaluation artifacts that persist metadata without their evidence bytes.
+    store = FilesystemArtifactStore(tmp_path / "artifacts")
+    data = b'{"status":"pass","task_id":"csv_fields"}\n'
+
+    first = store.put_bytes(data, suffix=".json")
+    second = store.put_bytes(data, suffix=".json")
+
+    assert first == second
+    assert first.path.read_bytes() == data
+    assert first.digest == "3fb5897e8b0f487e0ff39f47c4183463b5eadeeb25094fd0c15bbf80cc490cb4"
+    assert first.size_bytes == len(data)
+    assert first.path.name == f"{first.digest}.json"
+    assert first.media_type == "application/json"
+
+
+def test_put_bytes_detects_corrupt_existing_content_address(tmp_path: Path) -> None:
+    store = FilesystemArtifactStore(tmp_path / "artifacts")
+    artifact = store.put_bytes(b"trusted evidence\n", suffix=".json")
+    artifact.path.write_bytes(b"corrupt")
+
+    with pytest.raises(UnsafeSnapshotError, match="digest"):
+        store.put_bytes(b"trusted evidence\n", suffix=".json")
+
+
+def test_put_bytes_rejects_symlink_at_content_address(tmp_path: Path) -> None:
+    store = FilesystemArtifactStore(tmp_path / "artifacts")
+    artifact = store.put_bytes(b"trusted evidence\n", suffix=".json")
+    outside = tmp_path / "outside.json"
+    outside.write_bytes(b"trusted evidence\n")
+    artifact.path.unlink()
+    artifact.path.symlink_to(outside)
+
+    with pytest.raises(UnsafeSnapshotError, match="symlink"):
+        store.put_bytes(b"trusted evidence\n", suffix=".json")
+
+
+@pytest.mark.parametrize("suffix", ["json", "../evidence", ".tar/json", ".", ".JSON"])
+def test_put_bytes_rejects_unsafe_or_nonnormalized_suffix(
+    tmp_path: Path,
+    suffix: str,
+) -> None:
+    with pytest.raises(ValueError, match="suffix"):
+        FilesystemArtifactStore(tmp_path / "artifacts").put_bytes(
+            b"evidence",
+            suffix=suffix,
+        )

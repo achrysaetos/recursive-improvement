@@ -57,7 +57,7 @@ class LocalSystem:
         return platform.machine().lower()
 
     def has_api_key(self) -> bool:
-        return bool(os.environ.get("OPENAI_API_KEY"))
+        return any(name == "OPENAI_API_KEY" for name in os.environ)
 
     def docker_server_version(self) -> str | None:
         try:

@@ -136,6 +136,16 @@ class ExperimentApplication:
             or str(candidate["state"]) != "promoted"
         ):
             raise ValueError("audit candidate must be a promoted organism in the experiment")
+        expected = tuple(
+            sorted(
+                (organism_id, task_id, 0)
+                for organism_id in (baseline_id, candidate_id)
+                for task_id in context.spec.task_ids["audit"]
+            )
+        )
+        existing = self.database.audit_evaluation_identities(experiment_id)
+        if existing and existing != expected:
+            raise ValueError("existing identities differ from the frozen audit pair")
         self.controller.run_audit(
             experiment_id=experiment_id,
             baseline_id=baseline_id,

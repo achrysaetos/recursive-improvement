@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
@@ -17,6 +19,7 @@ from rsi.evolution import (
     EvaluationRequest,
     EvolutionController,
     EvolutionInterrupted,
+    IntegrityFailure,
     PreparedChild,
     ProposalRequest,
 )
@@ -414,3 +417,184 @@ def test_audit_precreates_baseline_first_exact_plan_and_changes_no_evolution_sta
         if summary.organism_id == candidate_id and summary.split == "audit"
     )
     assert candidate_audit.regressions == ("audit-0",)
+
+    another_candidate = database.create_organism(
+        experiment_id,
+        "7" * 64,
+        intermediary_id,
+        "promoted",
+    )
+    calls_before_rejection = len(runtime.requests)
+    with pytest.raises(ValueError, match="frozen audit pair"):
+        application.audit(context, candidate_id=another_candidate)
+    assert len(runtime.requests) == calls_before_rejection
+    assert database.count_rows("evaluations") == 16
+
+
+def test_partial_first_audit_reuses_all_eight_frozen_identities(
+    tmp_path: Path,
+) -> None:
+    application, database, runtime, _ = _application(tmp_path)
+    experiment_id = application.baseline(_context())
+    candidate_id = database.create_organism(
+        experiment_id,
+        "9" * 64,
+        1,
+        "promoted",
+    )
+    with database.connect() as connection, connection:
+        connection.execute(
+            "UPDATE experiments SET status = 'closed' WHERE id = ?",
+            (experiment_id,),
+        )
+    context = replace(_context(experiment_id=experiment_id), status="closed")
+    runtime.errors.append(EvolutionInterrupted("audit interrupted"))
+
+    with pytest.raises(EvolutionInterrupted, match="audit interrupted"):
+        application.audit(context, candidate_id=candidate_id)
+    with database.connect() as connection:
+        first_rows = connection.execute(
+            """
+            SELECT organism_id, task_id, repetition, status
+            FROM evaluations WHERE purpose = 'audit' ORDER BY id
+            """
+        ).fetchall()
+
+    application.audit(context, candidate_id=candidate_id)
+
+    assert len(first_rows) == 8
+    assert [str(row["status"]) for row in first_rows].count("interrupted") == 1
+    assert [str(row["status"]) for row in first_rows].count("pending") == 7
+    assert len([request for request in runtime.requests if request.purpose == "audit"]) == 9
+    with database.connect() as connection:
+        final_rows = connection.execute(
+            """
+            SELECT organism_id, task_id, repetition, status
+            FROM evaluations WHERE purpose = 'audit' ORDER BY id
+            """
+        ).fetchall()
+    assert len(final_rows) == 8
+    assert {str(row["status"]) for row in final_rows} == {"valid"}
+
+
+def test_concurrent_first_audits_atomically_freeze_one_candidate_pair(
+    tmp_path: Path,
+) -> None:
+    application, database, _, _ = _application(tmp_path)
+    experiment_id = application.baseline(_context())
+    candidates = tuple(
+        database.create_organism(
+            experiment_id,
+            str(index) * 64,
+            1,
+            "promoted",
+        )
+        for index in (7, 8)
+    )
+    with database.connect() as connection, connection:
+        connection.execute(
+            "UPDATE experiments SET status = 'closed' WHERE id = ?",
+            (experiment_id,),
+        )
+    context = replace(_context(experiment_id=experiment_id), status="closed")
+    original_identities = database.audit_evaluation_identities
+    first_checks = threading.Barrier(2)
+
+    def synchronized_identities(value: int) -> tuple[tuple[int, str, int], ...]:
+        identities = original_identities(value)
+        if not identities:
+            first_checks.wait(timeout=5)
+        return identities
+
+    database.audit_evaluation_identities = synchronized_identities  # type: ignore[method-assign]
+
+    def run(candidate_id: int) -> Exception | None:
+        try:
+            application.audit(context, candidate_id=candidate_id)
+        except Exception as error:
+            return error
+        return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = tuple(pool.map(run, candidates))
+
+    assert sum(outcome is None for outcome in outcomes) == 1
+    rejection = next(outcome for outcome in outcomes if outcome is not None)
+    assert isinstance(rejection, ValueError)
+    assert "frozen audit pair" in str(rejection)
+    assert len(database.audit_evaluation_identities(experiment_id)) == 8
+
+
+def test_concurrent_same_pair_audit_claims_each_paid_identity_once(
+    tmp_path: Path,
+) -> None:
+    application, database, runtime, _ = _application(tmp_path)
+    experiment_id = application.baseline(_context())
+    candidate_id = database.create_organism(
+        experiment_id,
+        "7" * 64,
+        1,
+        "promoted",
+    )
+    with database.connect() as connection, connection:
+        connection.execute(
+            "UPDATE experiments SET status = 'closed' WHERE id = ?",
+            (experiment_id,),
+        )
+    context = replace(_context(experiment_id=experiment_id), status="closed")
+    original_records = application.controller._exact_evaluation_records
+    pending_snapshots = threading.Barrier(2)
+
+    def synchronized_records(**values):  # type: ignore[no-untyped-def]
+        records = original_records(**values)
+        if (
+            values["purpose"] == "audit"
+            and values["organism_id"] == 1
+            and all(record.status == "pending" for record in records)
+        ):
+            pending_snapshots.wait(timeout=5)
+        return records
+
+    application.controller._exact_evaluation_records = (  # type: ignore[method-assign]
+        synchronized_records
+    )
+    original_claim = database.claim_evaluation
+    first_claimed = threading.Event()
+    competing_claim_seen = threading.Event()
+
+    def synchronized_claim(evaluation_id: int) -> str:
+        status = original_claim(evaluation_id)
+        with database.connect() as connection:
+            row = connection.execute(
+                "SELECT purpose, task_id FROM evaluations WHERE id = ?",
+                (evaluation_id,),
+            ).fetchone()
+        if row is not None and tuple(row) == ("audit", "audit-0"):
+            if status == "claimed":
+                first_claimed.set()
+                assert competing_claim_seen.wait(timeout=5)
+            elif status == "running":
+                assert first_claimed.wait(timeout=5)
+                competing_claim_seen.set()
+        return status
+
+    database.claim_evaluation = synchronized_claim  # type: ignore[method-assign]
+
+    def run() -> Exception | None:
+        try:
+            application.audit(context, candidate_id=candidate_id)
+        except Exception as error:
+            return error
+        return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = tuple(pool.map(lambda _index: run(), range(2)))
+
+    assert sum(outcome is None for outcome in outcomes) == 1
+    rejection = next(outcome for outcome in outcomes if outcome is not None)
+    assert isinstance(rejection, IntegrityFailure)
+    assert first_claimed.is_set()
+    assert competing_claim_seen.is_set()
+    audit_requests = [request for request in runtime.requests if request.purpose == "audit"]
+    assert len(audit_requests) == 8
+    assert len({request.evaluation_id for request in audit_requests}) == 8

@@ -279,29 +279,18 @@ class EvolutionController:
         """Evaluate the frozen baseline/candidate audit pair without state changes."""
 
         spec = self._experiment_spec(experiment_id)
-        baseline_expected = self._create_evaluation_plan(
+        expected = tuple((task_id, 0) for task_id in sorted(spec.task_ids["audit"]))
+        self.database.freeze_audit_evaluation_plan(
             experiment_id=experiment_id,
-            organism_id=baseline_id,
+            baseline_id=baseline_id,
+            candidate_id=candidate_id,
             task_ids=spec.task_ids["audit"],
-            split="audit",
-            repetitions=1,
-            purpose="audit",
-            case_set="hidden",
-        )
-        candidate_expected = self._create_evaluation_plan(
-            experiment_id=experiment_id,
-            organism_id=candidate_id,
-            task_ids=spec.task_ids["audit"],
-            split="audit",
-            repetitions=1,
-            purpose="audit",
-            case_set="hidden",
         )
         self._execute_evaluation_plan(
             runtime=runtime,
             organism_id=baseline_id,
             source_hash=self.database.organism_source_hash(baseline_id),
-            expected=baseline_expected,
+            expected=expected,
             split="audit",
             purpose="audit",
             case_set="hidden",
@@ -310,7 +299,7 @@ class EvolutionController:
             runtime=runtime,
             organism_id=candidate_id,
             source_hash=self.database.organism_source_hash(candidate_id),
-            expected=candidate_expected,
+            expected=expected,
             split="audit",
             purpose="audit",
             case_set="hidden",
@@ -605,7 +594,13 @@ class EvolutionController:
                 raise IntegrityFailure(detail)
             if record.status == "invalid":
                 raise IntegrityFailure(record.detail or "persisted evaluation is invalid")
-            self.database.start_evaluation(record.id)
+            claim = self.database.claim_evaluation(record.id)
+            if claim == "valid":
+                continue
+            if claim == "running":
+                raise IntegrityFailure(
+                    "evaluation identity is already running; duplicate execution refused"
+                )
             request = EvaluationRequest(
                 evaluation_id=record.id,
                 organism_id=organism_id,

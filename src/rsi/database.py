@@ -230,6 +230,18 @@ class Database:
                 raise KeyError(f"experiment does not exist: {experiment_id}")
             return str(row["manifest_json"])
 
+    def experiment_status(self, experiment_id: int) -> str:
+        """Return the persisted lifecycle status for one experiment."""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT status FROM experiments WHERE id = ?",
+                (experiment_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"experiment does not exist: {experiment_id}")
+        return str(row["status"])
+
     def close_experiment(
         self,
         experiment_id: int,
@@ -1304,6 +1316,37 @@ class Database:
             )
             return "running"
 
+    def claim_evaluation(self, evaluation_id: int) -> str:
+        """Atomically claim resumable work without duplicating an active call."""
+
+        timestamp = _now()
+        with self.connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._evaluation_row(connection, evaluation_id)
+            status = str(row["status"])
+            if status in {"running", "valid"}:
+                return status
+            if status not in {"pending", "interrupted", "budget_exhausted"}:
+                raise ValueError(f"evaluation status is terminal: {status}")
+            connection.execute(
+                """
+                UPDATE evaluations
+                SET status = 'running', score_json = NULL,
+                    artifact_digest = NULL, detail = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (timestamp, evaluation_id),
+            )
+            connection.execute(
+                """
+                INSERT INTO evaluation_transitions(
+                    evaluation_id, from_status, to_status, detail, created_at
+                ) VALUES (?, ?, 'running', 'evaluation started', ?)
+                """,
+                (evaluation_id, status, timestamp),
+            )
+            return "claimed"
+
     def finish_evaluation(
         self,
         evaluation_id: int,
@@ -1454,6 +1497,100 @@ class Database:
             )
             for row in rows
         )
+
+    def audit_evaluation_identities(
+        self,
+        experiment_id: int,
+    ) -> tuple[tuple[int, str, int], ...]:
+        """Return the experiment-wide frozen terminal-audit identities."""
+
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT organism_id, task_id, repetition
+                FROM evaluations
+                WHERE experiment_id = ?
+                  AND split = 'audit' AND purpose = 'audit' AND case_set = 'hidden'
+                ORDER BY organism_id, task_id, repetition
+                """,
+                (experiment_id,),
+            ).fetchall()
+        return tuple(
+            (int(row["organism_id"]), str(row["task_id"]), int(row["repetition"])) for row in rows
+        )
+
+    def freeze_audit_evaluation_plan(
+        self,
+        *,
+        experiment_id: int,
+        baseline_id: int,
+        candidate_id: int,
+        task_ids: tuple[str, ...],
+    ) -> None:
+        """Atomically bind an experiment to one exact terminal-audit pair."""
+
+        if baseline_id == candidate_id:
+            raise ValueError("audit baseline and candidate must differ")
+        if not task_ids or any(not task_id for task_id in task_ids):
+            raise ValueError("audit task identities must not be empty")
+        if len(set(task_ids)) != len(task_ids):
+            raise ValueError("audit task identities must be unique")
+        expected = tuple(
+            sorted(
+                (organism_id, task_id, 0)
+                for organism_id in (baseline_id, candidate_id)
+                for task_id in task_ids
+            )
+        )
+        timestamp = _now()
+        with self.connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                """
+                SELECT organism_id, task_id, repetition
+                FROM evaluations
+                WHERE experiment_id = ?
+                  AND split = 'audit' AND purpose = 'audit' AND case_set = 'hidden'
+                ORDER BY organism_id, task_id, repetition
+                """,
+                (experiment_id,),
+            ).fetchall()
+            existing = tuple(
+                (int(row["organism_id"]), str(row["task_id"]), int(row["repetition"]))
+                for row in rows
+            )
+            if existing:
+                if existing != expected:
+                    raise ValueError("existing identities differ from the frozen audit pair")
+                return
+            for organism_id, task_id, repetition in expected:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO evaluations(
+                        experiment_id, organism_id, task_id, split, repetition,
+                        purpose, case_set, status, score_json, artifact_digest, detail,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, 'audit', ?, 'audit', 'hidden',
+                              'pending', NULL, NULL, NULL, ?, ?)
+                    """,
+                    (
+                        experiment_id,
+                        organism_id,
+                        task_id,
+                        repetition,
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+                evaluation_id = self._last_id(cursor)
+                connection.execute(
+                    """
+                    INSERT INTO evaluation_transitions(
+                        evaluation_id, from_status, to_status, detail, created_at
+                    ) VALUES (?, NULL, 'pending', 'evaluation created', ?)
+                    """,
+                    (evaluation_id, timestamp),
+                )
 
     def count_rows(self, table: str) -> int:
         if table not in self.table_names():

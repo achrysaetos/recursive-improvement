@@ -143,17 +143,37 @@ def _application(
     command: str,
 ) -> ExperimentApplication:
     dependencies = cast(_CliDependencies, cli_context.obj)
+    api_key: str | None = None
+    validation_message: str | None = None
+    reader_failure_type: str | None = None
     try:
         api_key = dependencies.api_key_reader()
-        return dependencies.application_factory(paths, command_context, api_key)
     except OperatorValidationError as error:
-        _abort(str(error))
+        validation_message = str(error)
     except Exception as error:
-        _runtime_abort(command, error)
+        reader_failure_type = type(error).__name__
+    if validation_message is not None:
+        _abort(validation_message)
+    if reader_failure_type is not None:
+        _runtime_abort_type(command, reader_failure_type)
+    if api_key is None:  # pragma: no cover - guarded by the typed reader contract
+        _runtime_abort_type(command, "TypeError")
+    try:
+        application = dependencies.application_factory(paths, command_context, api_key)
+    except Exception as error:
+        factory_failure_type = type(error).__name__
+    else:
+        return application
+    del api_key
+    _runtime_abort_type(command, factory_failure_type)
 
 
 def _runtime_abort(command: str, error: Exception) -> NoReturn:
-    _abort(f"{command} execution failed: {type(error).__name__}", code=3)
+    _runtime_abort_type(command, type(error).__name__)
+
+
+def _runtime_abort_type(command: str, error_type: str) -> NoReturn:
+    _abort(f"{command} execution failed: {error_type}", code=3)
 
 
 def _require_applied_statuses(command: str, statuses: tuple[str, ...]) -> None:
@@ -226,7 +246,11 @@ def baseline(
         experiment_id = application.baseline(command_context)
     except Exception as error:
         _runtime_abort("baseline", error)
-    typer.echo(f"experiment={experiment_id} status=open baseline=complete")
+    try:
+        status = Database(paths.database).experiment_status(experiment_id)
+    except Exception as error:
+        _runtime_abort("baseline", error)
+    typer.echo(f"experiment={experiment_id} status={status} baseline=complete")
 
 
 @app.command()

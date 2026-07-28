@@ -185,6 +185,11 @@ def preflight_audit(
         )
     if str(candidate["state"]) != "promoted":
         raise OperatorValidationError("audit candidate must be frozen in promoted state")
+    _require_audit_pair_compatible(
+        database,
+        context,
+        candidate_id=candidate_id,
+    )
     if not _audit_plan_is_complete(
         database,
         context,
@@ -532,7 +537,7 @@ def build_report(
         ).fetchall()
         promotions = connection.execute(
             """
-            SELECT reason_json FROM promotions
+            SELECT parent_id, child_id, reason_json FROM promotions
             WHERE experiment_id = ? ORDER BY id
             """,
             (experiment_id,),
@@ -575,6 +580,16 @@ def build_report(
         raise OperatorValidationError("persisted experiment manifest is malformed") from error
     if not isinstance(manifest_value, dict):
         raise OperatorValidationError("persisted experiment manifest must be an object")
+    spec_document = dict(manifest_value)
+    spec_document.pop("max_usd", None)
+    try:
+        report_spec = ExperimentSpec.model_validate_json(
+            json.dumps(spec_document, sort_keys=True, separators=(",", ":"))
+        )
+    except ValidationError as error:
+        raise OperatorValidationError(
+            "persisted experiment manifest cannot define report identities"
+        ) from error
 
     score_by_organism: dict[int, ScoreVector] = {}
     lineage: list[LineageNode] = []
@@ -594,6 +609,10 @@ def build_report(
             persisted_score = _score(str(row["development_score_json"]))
             score_by_organism[organism_id] = persisted_score
 
+    decisions = [
+        PromotionDecision.model_validate_json(str(row["reason_json"])) for row in promotions
+    ]
+
     grouped_evaluations: dict[tuple[int, str, str, str], list[sqlite3.Row]] = {}
     failures = [
         FailureSummary(
@@ -605,6 +624,13 @@ def build_report(
     ]
     for row in evaluations:
         status = str(row["status"])
+        key = (
+            int(row["organism_id"]),
+            str(row["split"]),
+            str(row["purpose"]),
+            str(row["case_set"]),
+        )
+        grouped_evaluations.setdefault(key, []).append(row)
         if row["score_json"] is None:
             if status not in {"pending", "running"}:
                 failures.append(
@@ -622,15 +648,8 @@ def build_report(
                     )
                 )
             continue
-        key = (
-            int(row["organism_id"]),
-            str(row["split"]),
-            str(row["purpose"]),
-            str(row["case_set"]),
-        )
-        grouped_evaluations.setdefault(key, []).append(row)
 
-    explicit_development = {
+    development_with_rows = {
         organism_id
         for organism_id, split, purpose, case_set in grouped_evaluations
         if (split, purpose, case_set) == ("development", "development", "hidden")
@@ -638,7 +657,7 @@ def build_report(
     for row in organisms:
         organism_id = int(row["id"])
         development_score = score_by_organism.get(organism_id)
-        if development_score is None or organism_id in explicit_development:
+        if development_score is None or organism_id in development_with_rows:
             continue
         parent_id = None if row["parent_id"] is None else int(row["parent_id"])
         summaries.append(
@@ -660,9 +679,41 @@ def build_report(
     if len(baseline_ids) != 1:
         raise OperatorValidationError("report requires exactly one original baseline")
     baseline_id = baseline_ids[0]
-    aggregate_by_group = {
-        key: _aggregate_evaluation_rows(rows) for key, rows in grouped_evaluations.items()
-    }
+    aggregate_by_group: dict[tuple[int, str, str, str], ScoreVector] = {}
+    for key, rows in grouped_evaluations.items():
+        organism_id, split, purpose, case_set = key
+        if (split, purpose, case_set) == ("promotion", "replay", "reserved"):
+            continue
+        expected = _expected_report_identities(
+            report_spec,
+            split=split,
+            purpose=purpose,
+            case_set=case_set,
+        )
+        actual = {(str(row["task_id"]), int(row["repetition"])) for row in rows}
+        complete = (
+            expected is not None
+            and actual == expected
+            and all(
+                str(row["status"]) == "valid"
+                and row["score_json"] is not None
+                and row["artifact_digest"] is not None
+                for row in rows
+            )
+        )
+        if not complete:
+            failures.append(
+                FailureSummary(
+                    phase=f"{split}/{purpose}/{case_set}",
+                    code="incomplete",
+                    detail=(
+                        f"organism {organism_id} has incomplete frozen evaluation "
+                        f"identities: {sorted(actual)}"
+                    ),
+                )
+            )
+            continue
+        aggregate_by_group[key] = _aggregate_evaluation_rows(rows)
     for key in sorted(aggregate_by_group):
         organism_id, split, purpose, case_set = key
         if split not in {"development", "promotion", "audit"}:
@@ -686,9 +737,84 @@ def build_report(
             )
         )
 
-    decisions = [
-        PromotionDecision.model_validate_json(str(row["reason_json"])) for row in promotions
-    ]
+    replay_rows_by_organism = {
+        organism_id: rows
+        for (organism_id, split, purpose, case_set), rows in grouped_evaluations.items()
+        if (split, purpose, case_set) == ("promotion", "replay", "reserved")
+    }
+    used_replay_evaluation_ids: set[int] = set()
+    for promotion, decision in zip(promotions, decisions, strict=True):
+        if decision.decision == "rejected" or not decision.gained_tasks:
+            continue
+        expected = {
+            (task_id, repetition)
+            for task_id in decision.gained_tasks
+            for repetition in range(report_spec.promotion_repetitions)
+        }
+        pair_scores: dict[int, ScoreVector] = {}
+        parent_id = int(promotion["parent_id"])
+        child_id = int(promotion["child_id"])
+        for organism_id in (parent_id, child_id):
+            rows = [
+                row
+                for row in replay_rows_by_organism.get(organism_id, [])
+                if str(row["task_id"]) in decision.gained_tasks
+            ]
+            used_replay_evaluation_ids.update(int(row["id"]) for row in rows)
+            actual = {(str(row["task_id"]), int(row["repetition"])) for row in rows}
+            complete = actual == expected and all(
+                str(row["status"]) == "valid"
+                and row["score_json"] is not None
+                and row["artifact_digest"] is not None
+                for row in rows
+            )
+            if not complete:
+                failures.append(
+                    FailureSummary(
+                        phase="promotion/replay/reserved",
+                        code="incomplete",
+                        detail=(
+                            f"promotion {parent_id}->{child_id} organism {organism_id} "
+                            f"has incomplete frozen replay identities: {sorted(actual)}"
+                        ),
+                    )
+                )
+                continue
+            pair_scores[organism_id] = _aggregate_evaluation_rows(rows)
+        parent_score = pair_scores.get(parent_id)
+        if parent_score is not None:
+            summaries.append(
+                _evaluation_summary(
+                    organism_id=parent_id,
+                    split="promotion",
+                    score=parent_score,
+                    parent_score=None,
+                )
+            )
+        child_score = pair_scores.get(child_id)
+        if child_score is not None:
+            summaries.append(
+                _evaluation_summary(
+                    organism_id=child_id,
+                    split="promotion",
+                    score=child_score,
+                    parent_score=parent_score,
+                )
+            )
+    for organism_id, rows in replay_rows_by_organism.items():
+        unplanned = [row for row in rows if int(row["id"]) not in used_replay_evaluation_ids]
+        if unplanned:
+            failures.append(
+                FailureSummary(
+                    phase="promotion/replay/reserved",
+                    code="incomplete",
+                    detail=(
+                        f"organism {organism_id} has replay evidence outside persisted "
+                        "promotion gains"
+                    ),
+                )
+            )
+
     replays = [
         CausalReplaySummary(
             child_id=int(row["child_id"]),
@@ -885,6 +1011,8 @@ def _audit_plan_is_complete(
         for organism_id in (baseline_id, candidate_id)
         for task_id in context.spec.task_ids["audit"]
     }
+    if set(database.audit_evaluation_identities(context.experiment_id)) != expected:
+        return False
     actual = {
         (int(row["organism_id"]), str(row["task_id"]), int(row["repetition"])) for row in rows
     }
@@ -894,6 +1022,38 @@ def _audit_plan_is_complete(
         and row["artifact_digest"] is not None
         for row in rows
     )
+
+
+def _require_audit_pair_compatible(
+    database: Database,
+    context: ExperimentContext,
+    *,
+    candidate_id: int,
+) -> None:
+    if context.experiment_id is None:
+        raise OperatorValidationError("audit requires a persisted experiment")
+    with database.connect() as connection:
+        baselines = connection.execute(
+            """
+            SELECT id FROM organisms
+            WHERE experiment_id = ? AND parent_id IS NULL
+            ORDER BY id
+            """,
+            (context.experiment_id,),
+        ).fetchall()
+    if len(baselines) != 1:
+        raise OperatorValidationError("audit requires exactly one original baseline")
+    baseline_id = int(baselines[0]["id"])
+    expected = tuple(
+        sorted(
+            (organism_id, task_id, 0)
+            for organism_id in (baseline_id, candidate_id)
+            for task_id in context.spec.task_ids["audit"]
+        )
+    )
+    existing = database.audit_evaluation_identities(context.experiment_id)
+    if existing and existing != expected:
+        raise OperatorValidationError("existing identities differ from the frozen audit pair")
 
 
 def _decimal(value: object, *, field: str, allow_zero: bool = False) -> Decimal:
@@ -937,6 +1097,29 @@ def _aggregate_evaluation_rows(rows: list[sqlite3.Row]) -> ScoreVector:
         usd_cost=sum((score.usd_cost for score in scores), Decimal(0)),
         wall_seconds=sum(score.wall_seconds for score in scores),
     )
+
+
+def _expected_report_identities(
+    spec: ExperimentSpec,
+    *,
+    split: str,
+    purpose: str,
+    case_set: str,
+) -> set[tuple[str, int]] | None:
+    task_ids: tuple[str, ...]
+    repetitions: int
+    if (split, purpose, case_set) == ("development", "development", "hidden"):
+        task_ids = spec.task_ids["development"]
+        repetitions = spec.development_repetitions
+    elif (split, purpose, case_set) == ("promotion", "promotion", "hidden"):
+        task_ids = spec.task_ids["promotion"]
+        repetitions = spec.promotion_repetitions
+    elif (split, purpose, case_set) == ("audit", "audit", "hidden"):
+        task_ids = spec.task_ids["audit"]
+        repetitions = 1
+    else:
+        return None
+    return {(task_id, repetition) for task_id in task_ids for repetition in range(repetitions)}
 
 
 def _json_object(value: object, *, field: str) -> dict[str, object]:

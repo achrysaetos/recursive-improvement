@@ -127,7 +127,7 @@ With OrbStack running, the opt-in suite must prove:
 - ownership-verified cleanup succeeds after success, failure, timeout, and
   output limiting;
 - terminal usage export/reconciliation is exact on success and retains the full
-  uncertain envelope after timeout, output limiting, or host interruption.
+  uncertain envelope after timeout or output limiting.
 
 The suite skips by default and requires the operator to enable it explicitly
 with three locally present immutable image IDs. A machine is ready for its

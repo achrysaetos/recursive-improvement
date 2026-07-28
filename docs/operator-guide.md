@@ -112,8 +112,9 @@ uv run rsi baseline \
   --spec /absolute/path/experiment.json \
   --max-usd 1.00 \
   --data-root /absolute/trusted/rsi-data
+export EXPERIMENT_ID='<experiment ID printed by baseline>'
 uv run rsi evolve \
-  --experiment 1 \
+  --experiment "${EXPERIMENT_ID}" \
   --iterations 1 \
   --max-usd 1.00 \
   --data-root /absolute/trusted/rsi-data
@@ -128,10 +129,10 @@ resuming:
 
 ```sh
 uv run rsi inspect \
-  --experiment 1 \
+  --experiment "${EXPERIMENT_ID}" \
   --data-root /absolute/trusted/rsi-data
 uv run rsi resume \
-  --experiment 1 \
+  --experiment "${EXPERIMENT_ID}" \
   --max-usd 1.00 \
   --data-root /absolute/trusted/rsi-data
 ```
@@ -147,10 +148,10 @@ supporting executable organism mutation.
 
 ```sh
 uv run rsi inspect \
-  --experiment 1 \
+  --experiment "${EXPERIMENT_ID}" \
   --data-root /absolute/trusted/rsi-data
 uv run rsi report \
-  --experiment 1 \
+  --experiment "${EXPERIMENT_ID}" \
   --data-root /absolute/trusted/rsi-data
 ```
 
@@ -167,16 +168,18 @@ consulted during development, retire and replace it before making scientific
 claims.
 
 Confirm `inspect` reports `status=closed`, then run the exact promoted candidate
-ID shown by inspection:
+ID shown by inspection. Capture that ID explicitly; do not assume database IDs
+start at one or that the promoted child is the next integer:
 
 ```sh
+export CANDIDATE_ID='<promoted organism ID printed by inspect>'
 uv run rsi audit \
-  --experiment 1 \
-  --candidate 2 \
+  --experiment "${EXPERIMENT_ID}" \
+  --candidate "${CANDIDATE_ID}" \
   --max-usd 1.00 \
   --data-root /absolute/trusted/rsi-data
 uv run rsi report \
-  --experiment 1 \
+  --experiment "${EXPERIMENT_ID}" \
   --data-root /absolute/trusted/rsi-data
 ```
 

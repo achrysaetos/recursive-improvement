@@ -43,9 +43,18 @@ docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' \
 ```
 
 The reported ID must be `sha256:<64 hex>` and the platform must be
-`linux/arm64`. Use that immutable ID in `solve_image_digest`,
-`gateway_image_digest`, or `score_image_digest`; never put a mutable tag into a
-manifest.
+`linux/arm64`. Put the immutable IDs into the exact `ExperimentSpec` mapping;
+never put a mutable tag into a manifest:
+
+```json
+{
+  "image_digests": {
+    "solve": "sha256:<solve image ID>",
+    "gateway": "sha256:<gateway image ID>",
+    "score": "sha256:<score image ID>"
+  }
+}
+```
 
 The solve image receives only the selected organism runtime, public task mount,
 and internal gateway client. The gateway image receives the API key, explicit

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import re
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -25,8 +25,11 @@ from rsi.docker_executor import (
     LocalDockerExecutor,
 )
 from rsi.knob_mutation import (
+    POLICY_VERSION,
     KnobMutationError,
+    KnobValidationEvidence,
     RuntimeKnobMutation,
+    ValidationEvidence,
     inspect_runtime_knob_mutation,
 )
 from rsi.models import MutationProposal, ResourceLimits
@@ -150,6 +153,11 @@ class OrganismSourceRepository:
         self.database = database
         self.scratch_root = scratch_root.expanduser().resolve(strict=False)
         self.activation = activation
+        if (
+            solve_image_digest is None
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", solve_image_digest) is None
+        ):
+            raise ValueError("solve image digest must be a pinned sha256 digest")
         self.solve_image_digest = solve_image_digest
         self.validator = validator or MutationValidator(DEFAULT_ORGANISM_POLICY)
         self.exporter = exporter or BaselineOrganismExporter()
@@ -245,7 +253,6 @@ class OrganismSourceRepository:
             validation_json = _validation_json(
                 validated,
                 knob=knob,
-                semantic_result="passed",
                 solve_image_digest=self.solve_image_digest,
             )
             artifact = self.store.put_tree(candidate)
@@ -288,27 +295,23 @@ def _validation_json(
     mutation: ValidatedMutation,
     *,
     knob: RuntimeKnobMutation | None,
-    semantic_result: str,
-    solve_image_digest: str | None,
+    solve_image_digest: str,
 ) -> str:
     knob_document = (
         None
         if knob is None
-        else {
-            "name": "OrganismConfig.max_output_chars",
-            "new_value": knob.new_value,
-            "old_value": knob.old_value,
-        }
+        else KnobValidationEvidence(
+            name="OrganismConfig.max_output_chars",
+            new_value=knob.new_value,
+            old_value=knob.old_value,
+        )
     )
-    return json.dumps(
-        {
-            "changed_paths": list(mutation.changed_paths),
-            "diff_sha256": mutation.diff_sha256,
-            "knob": knob_document,
-            "policy_version": "dgm-v1-constrained-knob-v1",
-            "semantic_result": semantic_result,
-            "solve_image_digest": solve_image_digest,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
+    evidence = ValidationEvidence(
+        changed_paths=tuple(sorted(mutation.changed_paths)),
+        diff_sha256=mutation.diff_sha256,
+        knob=knob_document,
+        policy_version=POLICY_VERSION,
+        semantic_probe_ok=True,
+        solve_image_digest=solve_image_digest,
     )
+    return evidence.canonical_json()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Sequence
 from datetime import date
 from decimal import Decimal
@@ -159,11 +160,23 @@ class FakeRuntime:
         self.prepare_calls += 1
         if self.prepare_error is not None:
             raise self.prepare_error
+        validation_json = json.dumps(
+            {
+                "changed_paths": ["runtime.py"],
+                "diff_sha256": hashlib.sha256(proposal.unified_diff.encode()).hexdigest(),
+                "knob": None,
+                "policy_version": "dgm-v1-constrained-knob-v1",
+                "semantic_probe_ok": True,
+                "solve_image_digest": "sha256:" + "c" * 64,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         return PreparedChild(
             source_hash=self.source_hash,
             source_artifact_size_bytes=111 if self.source_hash == "a" * 64 else 123,
             source_artifact_relative_path=f"sources/{self.source_hash}.tar",
-            validation_json='{"policy_version":"test-v1"}',
+            validation_json=validation_json,
         )
 
     def evaluate(self, request: EvaluationRequest) -> EvaluationOutcome:
@@ -235,7 +248,8 @@ def test_end_to_end_persists_exact_plan_replay_and_artifacts_before_aggregation(
     assert database.count_rows("artifacts") == 58
     mutation = database.mutation_by_key(f"experiment:{experiment_id}:iteration:0")
     assert mutation is not None
-    assert mutation.validation_json == '{"policy_version":"test-v1"}'
+    assert mutation.validation_json is not None
+    assert json.loads(mutation.validation_json)["policy_version"] == "dgm-v1-constrained-knob-v1"
 
     report = build_report(database, experiment_id=experiment_id, data_root=tmp_path)
     assert len(report.causal_replays) == 4

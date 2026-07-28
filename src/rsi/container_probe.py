@@ -49,6 +49,15 @@ _PROMPT_VARIABLES: dict[str, object] = {
 _CHILD_SUCCESS = "activation-child-ok\n"
 _CHILD_IMPORT_FAILED = "activation-child-import-failed\n"
 _CHILD_SCRIPT_FAILED = "activation-child-script-failed\n"
+_PROBE_OBSERVATION_TEMPLATE = """\
+{% if exception_info %}<exception>{{ exception_info }}</exception>
+{% endif %}<returncode>{{ returncode }}</returncode>
+{% if truncated %}<warning>Command output was truncated.</warning>
+<output_head>{{ output_head }}</output_head>
+<elided_chars>{{ elided_chars }}</elided_chars>
+<output_tail>{{ output_tail }}</output_tail>
+{% else %}<output>{{ output }}</output>
+{% endif %}"""
 
 
 class ProbeInputError(ValueError):
@@ -399,20 +408,22 @@ def _exercise_output_truncation(agent_type: type[object]) -> bool:
         or not isinstance(result_type, type)
     ):
         return False
-    config = config_type()
+    config = config_type(observation_template=_PROBE_OBSERVATION_TEMPLATE)
     limit = getattr(config, "max_output_chars", None)
     if type(limit) is not int or limit not in {2_000, 5_000, 10_000, 20_000}:
         return False
-    short_output = "s" * limit
-    short = cast(
-        str,
-        render_observation(
-            result=result_type(output=short_output, returncode=0),
-            config=config,
-            template_vars={},
-        ),
-    )
-    expected_short = f"<returncode>0</returncode>\n<output>{short_output}</output>\n"
+    for output in ("b" * (limit - 1), "e" * limit):
+        rendered = cast(
+            str,
+            render_observation(
+                result=result_type(output=output, returncode=0),
+                config=config,
+                template_vars={},
+            ),
+        )
+        expected = f"<returncode>0</returncode>\n<output>{output}</output>\n"
+        if rendered != expected:
+            return False
     long_output = "h" * (limit // 2) + "1234567" + "t" * (limit - limit // 2)
     long = cast(
         str,
@@ -429,7 +440,7 @@ def _exercise_output_truncation(agent_type: type[object]) -> bool:
         "<elided_chars>7</elided_chars>\n"
         f"<output_tail>{'t' * (limit - limit // 2)}</output_tail>\n"
     )
-    return short == expected_short and long == expected_long
+    return long == expected_long
 
 
 def _bash_response(command: str, call_id: str) -> ModelResponse:

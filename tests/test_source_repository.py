@@ -17,6 +17,8 @@ from rsi.models import MutationProposal, ResourceLimits
 from rsi.mutations import ActivationReport, MutationRejected, ValidatedMutation
 from rsi.source_repository import OrganismSourceRepository
 
+_SOLVE_IMAGE_DIGEST = "sha256:" + "a" * 64
+
 
 class CompleteActivation:
     def probe(
@@ -191,6 +193,7 @@ def test_baseline_and_valid_child_are_content_addressed_registered_and_recoverab
         database=database,
         scratch_root=tmp_path / "state" / "workspaces",
         activation=CompleteActivation(),
+        solve_image_digest=_SOLVE_IMAGE_DIGEST,
     )
 
     baseline = repository.create_baseline()
@@ -210,6 +213,19 @@ def test_baseline_and_valid_child_are_content_addressed_registered_and_recoverab
     assert not any(repository.scratch_root.iterdir())
 
 
+def test_source_repository_requires_a_pinned_solve_image_digest(tmp_path: Path) -> None:
+    database = Database(tmp_path / "state" / "results.sqlite")
+    database.migrate()
+
+    with pytest.raises(ValueError, match="solve image digest"):
+        OrganismSourceRepository(
+            store=FilesystemArtifactStore(tmp_path / "state" / "artifacts"),
+            database=database,
+            scratch_root=tmp_path / "state" / "workspaces",
+            activation=CompleteActivation(),
+        )
+
+
 def test_failed_activation_is_not_archived_and_scratch_is_removed(tmp_path: Path) -> None:
     database = Database(tmp_path / "state" / "results.sqlite")
     database.migrate()
@@ -218,6 +234,7 @@ def test_failed_activation_is_not_archived_and_scratch_is_removed(tmp_path: Path
         database=database,
         scratch_root=tmp_path / "state" / "workspaces",
         activation=FailingActivation(),
+        solve_image_digest=_SOLVE_IMAGE_DIGEST,
     )
     baseline = repository.create_baseline()
 
@@ -240,6 +257,7 @@ def test_parent_export_is_disposable_and_read_from_verified_snapshot(tmp_path: P
         database=database,
         scratch_root=tmp_path / "state" / "workspaces",
         activation=CompleteActivation(),
+        solve_image_digest=_SOLVE_IMAGE_DIGEST,
     )
     baseline = repository.create_baseline()
 
@@ -289,6 +307,7 @@ def test_docker_activation_probe_requires_clean_completed_execution(
         database=Database(tmp_path / "results.sqlite"),
         scratch_root=tmp_path / "scratch",
         activation=FailingActivation(),
+        solve_image_digest=_SOLVE_IMAGE_DIGEST,
     ).validator.inspect(_proposal(7), expected_parent_id=7)
 
     with pytest.raises(ActivationOutputError, match="stderr"):
@@ -339,6 +358,7 @@ def test_docker_activation_probe_strictly_parses_clean_stdout(tmp_path: Path) ->
         database=database,
         scratch_root=tmp_path / "scratch",
         activation=FailingActivation(),
+        solve_image_digest=_SOLVE_IMAGE_DIGEST,
     ).validator.inspect(_proposal(7), expected_parent_id=7)
 
     report = probe.probe(
@@ -438,7 +458,7 @@ def test_docker_composition_accepts_only_the_trusted_runtime_knob_and_emits_evid
             "old_value": 10_000,
         },
         "policy_version": "dgm-v1-constrained-knob-v1",
-        "semantic_result": "passed",
+        "semantic_probe_ok": True,
         "solve_image_digest": solve_image,
     }
 

@@ -14,7 +14,11 @@ from importlib import resources
 from pathlib import Path, PurePosixPath
 from typing import cast
 
-from rsi.models import PromotionDecision, ScoreVector
+from pydantic import ValidationError
+
+from rsi.knob_mutation import ValidationEvidence
+from rsi.models import MutationProposal, PromotionDecision, ScoreVector
+from rsi.mutations import DEFAULT_ORGANISM_POLICY, MutationValidator
 
 
 class InvalidTransition(ValueError):
@@ -577,6 +581,10 @@ class Database:
             != validation_json
         ):
             raise ValueError("validation evidence must be a canonical JSON object")
+        try:
+            evidence = ValidationEvidence.model_validate(validation_document)
+        except ValidationError as error:
+            raise ValueError("validation evidence does not match the exact schema") from error
         timestamp = _now()
         with self.connect() as connection, connection:
             source_path = self._validated_artifact_metadata(
@@ -594,6 +602,19 @@ class Database:
                 timestamp=timestamp,
             )
             mutation = self._mutation_row(connection, mutation_id)
+            try:
+                proposal = MutationProposal.model_validate_json(str(mutation["proposal_json"]))
+                validated = MutationValidator(DEFAULT_ORGANISM_POLICY).inspect(
+                    proposal,
+                    expected_parent_id=int(mutation["parent_id"]),
+                )
+            except (ValidationError, ValueError) as error:
+                raise ValueError("persisted mutation proposal is invalid") from error
+            if (
+                evidence.changed_paths != tuple(sorted(validated.changed_paths))
+                or evidence.diff_sha256 != validated.diff_sha256
+            ):
+                raise ValueError("validation evidence does not match the persisted proposal")
             if mutation["organism_id"] is not None:
                 if str(mutation["validation_json"]) != validation_json:
                     raise ValueError("persisted validation evidence differs on replay")

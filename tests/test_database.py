@@ -1,4 +1,5 @@
 import hashlib
+import json
 import sqlite3
 from decimal import Decimal
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from rsi.database import Database, InvalidTransition, MigrationDrift
-from rsi.models import ScoreVector
+from rsi.models import MutationProposal, ScoreVector
 
 EXPECTED_TABLES = {
     "artifacts",
@@ -27,6 +28,39 @@ EXPECTED_TABLES = {
 def create_experiment(db: Database, manifest_json: str = "{}") -> int:
     digest = hashlib.sha256(manifest_json.encode()).hexdigest()
     return db.create_experiment(digest, manifest_json)
+
+
+def _validation_proposal(parent_id: int) -> MutationProposal:
+    return MutationProposal(
+        parent_id=parent_id,
+        hypothesis="Clarify one runtime prompt.",
+        expected_behavior="The prompt remains renderable.",
+        risks=("Wording may change behavior.",),
+        unified_diff=(
+            "diff --git a/runtime.py b/runtime.py\n"
+            "--- a/runtime.py\n"
+            "+++ b/runtime.py\n"
+            "@@ -1 +1 @@\n"
+            "-VALUE = 1\n"
+            "+VALUE = 2\n"
+        ),
+    )
+
+
+def _validation_document(
+    proposal: MutationProposal,
+    **updates: object,
+) -> str:
+    document: dict[str, object] = {
+        "changed_paths": ["runtime.py"],
+        "diff_sha256": hashlib.sha256(proposal.unified_diff.encode()).hexdigest(),
+        "knob": None,
+        "policy_version": "dgm-v1-constrained-knob-v1",
+        "semantic_probe_ok": True,
+        "solve_image_digest": "sha256:" + "c" * 64,
+    }
+    document.update(updates)
+    return json.dumps(document, sort_keys=True, separators=(",", ":"))
 
 
 def test_migrations_create_expected_tables_and_are_idempotent(tmp_path: Path) -> None:
@@ -396,24 +430,172 @@ def test_prepared_child_persists_canonical_validation_evidence(tmp_path: Path) -
         idempotency_key=f"experiment:{experiment}:iteration:0",
         selection_json="{}",
     )
+    proposal = _validation_proposal(parent)
     db.set_mutation_proposal(
         mutation.id,
-        proposal_json="{}",
-        hypothesis="bounded knob",
+        proposal_json=proposal.model_dump_json(),
+        hypothesis=proposal.hypothesis,
     )
+    validation_json = _validation_document(proposal)
 
     organism_id = db.register_prepared_child(
         mutation.id,
         source_hash="b" * 64,
         source_artifact_size_bytes=123,
         source_artifact_relative_path=f"sources/{'b' * 64}.tar",
-        validation_json='{"policy_version":"dgm-v1-constrained-knob-v1"}',
+        validation_json=validation_json,
     )
 
     assert organism_id is not None
     persisted = db.mutation_by_key(f"experiment:{experiment}:iteration:0")
     assert persisted is not None
-    assert persisted.validation_json == '{"policy_version":"dgm-v1-constrained-knob-v1"}'
+    assert persisted.validation_json == validation_json
+
+
+@pytest.mark.parametrize(
+    "validation_json",
+    [
+        "{}",
+        (
+            '{"changed_paths":["runtime.py"],"diff_sha256":"'
+            + "d" * 64
+            + '","knob":null,"policy_version":"wrong",'
+            '"semantic_probe_ok":true,"solve_image_digest":"sha256:' + "c" * 64 + '"}'
+        ),
+        (
+            '{"changed_paths":["runtime.py"],"diff_sha256":"'
+            + "d" * 64
+            + '","knob":null,"policy_version":"dgm-v1-constrained-knob-v1",'
+            '"semantic_probe_ok":false,"solve_image_digest":"sha256:' + "c" * 64 + '"}'
+        ),
+        (
+            '{"changed_paths":["runtime.py"],"diff_sha256":"'
+            + "d" * 64
+            + '","knob":null,"policy_version":"dgm-v1-constrained-knob-v1",'
+            '"semantic_probe_ok":true,"solve_image_digest":null}'
+        ),
+        (
+            '{"changed_paths":["runtime.py"],"diff_sha256":"'
+            + "d" * 64
+            + '","knob":{"name":"OrganismConfig.max_output_chars",'
+            '"new_value":3000,"old_value":10000},'
+            '"policy_version":"dgm-v1-constrained-knob-v1",'
+            '"semantic_probe_ok":true,"solve_image_digest":"sha256:' + "c" * 64 + '"}'
+        ),
+        (
+            '{"changed_paths":["runtime.py","agent.py"],"diff_sha256":"'
+            + "d" * 64
+            + '","knob":null,"policy_version":"dgm-v1-constrained-knob-v1",'
+            '"semantic_probe_ok":true,"solve_image_digest":"sha256:' + "c" * 64 + '"}'
+        ),
+        (
+            '{"changed_paths":["runtime.py"],"diff_sha256":"'
+            + "d" * 64
+            + '","knob":null,"policy_version":"dgm-v1-constrained-knob-v1",'
+            '"semantic_probe_ok":true,"solve_image_digest":"sha256:'
+            + "c" * 64
+            + '","unexpected":true}'
+        ),
+    ],
+)
+def test_prepared_child_rejects_incomplete_validation_evidence(
+    tmp_path: Path,
+    validation_json: str,
+) -> None:
+    db = Database(tmp_path / "results.sqlite")
+    db.migrate()
+    experiment = create_experiment(db, '{"iterations":1,"seed":7}')
+    parent = db.create_organism(experiment, "a" * 64, None, "archived")
+    mutation = db.create_or_get_mutation(
+        experiment_id=experiment,
+        parent_id=parent,
+        iteration=0,
+        idempotency_key=f"experiment:{experiment}:iteration:0",
+        selection_json="{}",
+    )
+    proposal = _validation_proposal(parent)
+    db.set_mutation_proposal(
+        mutation.id,
+        proposal_json=proposal.model_dump_json(),
+        hypothesis=proposal.hypothesis,
+    )
+
+    with pytest.raises(ValueError, match="validation evidence"):
+        db.register_prepared_child(
+            mutation.id,
+            source_hash="b" * 64,
+            source_artifact_size_bytes=123,
+            source_artifact_relative_path=f"sources/{'b' * 64}.tar",
+            validation_json=validation_json,
+        )
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"changed_paths": ["agent.py"]},
+        {"diff_sha256": "d" * 64},
+    ],
+)
+def test_prepared_child_binds_validation_evidence_to_persisted_proposal(
+    tmp_path: Path,
+    updates: dict[str, object],
+) -> None:
+    db = Database(tmp_path / "results.sqlite")
+    db.migrate()
+    experiment = create_experiment(db, '{"iterations":1,"seed":7}')
+    parent = db.create_organism(experiment, "a" * 64, None, "archived")
+    mutation = db.create_or_get_mutation(
+        experiment_id=experiment,
+        parent_id=parent,
+        iteration=0,
+        idempotency_key=f"experiment:{experiment}:iteration:0",
+        selection_json="{}",
+    )
+    proposal = _validation_proposal(parent)
+    db.set_mutation_proposal(
+        mutation.id,
+        proposal_json=proposal.model_dump_json(),
+        hypothesis=proposal.hypothesis,
+    )
+
+    with pytest.raises(ValueError, match="persisted proposal"):
+        db.register_prepared_child(
+            mutation.id,
+            source_hash="b" * 64,
+            source_artifact_size_bytes=123,
+            source_artifact_relative_path=f"sources/{'b' * 64}.tar",
+            validation_json=_validation_document(proposal, **updates),
+        )
+
+
+def test_prepared_child_requires_a_strict_true_semantic_result(tmp_path: Path) -> None:
+    db = Database(tmp_path / "results.sqlite")
+    db.migrate()
+    experiment = create_experiment(db, '{"iterations":1,"seed":7}')
+    parent = db.create_organism(experiment, "a" * 64, None, "archived")
+    mutation = db.create_or_get_mutation(
+        experiment_id=experiment,
+        parent_id=parent,
+        iteration=0,
+        idempotency_key=f"experiment:{experiment}:iteration:0",
+        selection_json="{}",
+    )
+    proposal = _validation_proposal(parent)
+    db.set_mutation_proposal(
+        mutation.id,
+        proposal_json=proposal.model_dump_json(),
+        hypothesis=proposal.hypothesis,
+    )
+
+    with pytest.raises(ValueError, match="exact schema"):
+        db.register_prepared_child(
+            mutation.id,
+            source_hash="b" * 64,
+            source_artifact_size_bytes=123,
+            source_artifact_relative_path=f"sources/{'b' * 64}.tar",
+            validation_json=_validation_document(proposal, semantic_probe_ok=1),
+        )
 
 
 def test_prepared_child_rejects_noncanonical_validation_evidence(tmp_path: Path) -> None:
@@ -428,10 +610,11 @@ def test_prepared_child_rejects_noncanonical_validation_evidence(tmp_path: Path)
         idempotency_key=f"experiment:{experiment}:iteration:0",
         selection_json="{}",
     )
+    proposal = _validation_proposal(parent)
     db.set_mutation_proposal(
         mutation.id,
-        proposal_json="{}",
-        hypothesis="bounded knob",
+        proposal_json=proposal.model_dump_json(),
+        hypothesis=proposal.hypothesis,
     )
 
     with pytest.raises(ValueError, match="canonical JSON"):
@@ -440,7 +623,7 @@ def test_prepared_child_rejects_noncanonical_validation_evidence(tmp_path: Path)
             source_hash="b" * 64,
             source_artifact_size_bytes=123,
             source_artifact_relative_path=f"sources/{'b' * 64}.tar",
-            validation_json='{ "policy_version": "not-canonical" }',
+            validation_json="{ }",
         )
 
 

@@ -4,8 +4,20 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Literal, Self
 
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
+
+POLICY_VERSION: Literal["dgm-v1-constrained-knob-v1"] = "dgm-v1-constrained-knob-v1"
 ALLOWED_MAX_OUTPUT_CHARS = frozenset({2_000, 5_000, 10_000, 20_000})
 
 
@@ -18,6 +30,66 @@ class RuntimeKnobMutation:
     old_value: int
     new_value: int
     covered_lines: frozenset[int]
+
+
+class KnobValidationEvidence(BaseModel):
+    """Exact durable evidence for an approved runtime knob transition."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: Literal["OrganismConfig.max_output_chars"]
+    new_value: StrictInt
+    old_value: StrictInt
+
+    @model_validator(mode="after")
+    def require_approved_transition(self) -> Self:
+        if (
+            self.old_value not in ALLOWED_MAX_OUTPUT_CHARS
+            or self.new_value not in ALLOWED_MAX_OUTPUT_CHARS
+            or self.old_value == self.new_value
+        ):
+            raise ValueError("knob evidence does not name an approved transition")
+        return self
+
+
+class ValidationEvidence(BaseModel):
+    """Exact proposal-bound evidence required before child evaluation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    changed_paths: tuple[str, ...]
+    diff_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    knob: KnobValidationEvidence | None
+    policy_version: Literal["dgm-v1-constrained-knob-v1"]
+    semantic_probe_ok: StrictBool
+    solve_image_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+    @field_validator("changed_paths")
+    @classmethod
+    def require_canonical_changed_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value or value != tuple(sorted(set(value))):
+            raise ValueError("changed_paths must be sorted, unique, and non-empty")
+        for raw in value:
+            path = PurePosixPath(raw)
+            if (
+                not raw
+                or "\\" in raw
+                or path.is_absolute()
+                or ".." in path.parts
+                or path.as_posix() != raw
+                or raw in {".", ""}
+            ):
+                raise ValueError("changed_paths contains an unsafe path")
+        return value
+
+    @model_validator(mode="after")
+    def require_successful_semantic_probe(self) -> Self:
+        if self.semantic_probe_ok is not True:
+            raise ValueError("semantic_probe_ok must be true")
+        return self
+
+    def canonical_json(self) -> str:
+        return self.model_dump_json()
 
 
 def inspect_runtime_knob_mutation(

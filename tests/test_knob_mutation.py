@@ -40,9 +40,17 @@ def _runtime(
     ("old", "new"),
     [
         (2_000, 5_000),
+        (2_000, 10_000),
+        (2_000, 20_000),
+        (5_000, 2_000),
         (5_000, 10_000),
+        (5_000, 20_000),
+        (10_000, 2_000),
+        (10_000, 5_000),
         (10_000, 20_000),
         (20_000, 2_000),
+        (20_000, 5_000),
+        (20_000, 10_000),
     ],
 )
 def test_inspector_accepts_only_the_discrete_integer_default_transition(
@@ -139,6 +147,49 @@ def test_inspector_does_not_approve_another_changed_file(tmp_path: Path) -> None
         )
         is None
     )
+
+
+def test_inspector_does_not_approve_a_decorator_change(tmp_path: Path) -> None:
+    parent = _tree(tmp_path, "parent", _runtime("10000"))
+    candidate = _tree(
+        tmp_path,
+        "candidate",
+        _runtime("20000").replace(
+            "@dataclass(frozen=True, slots=True)",
+            "@dataclass(frozen=True, slots=False)",
+        ),
+    )
+
+    assert (
+        inspect_runtime_knob_mutation(
+            parent,
+            candidate,
+            changed_paths=("runtime.py",),
+        )
+        is None
+    )
+
+
+def test_inspector_reports_both_shifted_parent_and_candidate_lines(tmp_path: Path) -> None:
+    parent = _tree(
+        tmp_path,
+        "parent",
+        _runtime("10000", prefix="# parent line\n"),
+    )
+    candidate = _tree(
+        tmp_path,
+        "candidate",
+        _runtime("20000", prefix="# candidate line one\n# candidate line two\n"),
+    )
+
+    evidence = inspect_runtime_knob_mutation(
+        parent,
+        candidate,
+        changed_paths=("runtime.py",),
+    )
+
+    assert evidence is not None
+    assert evidence.covered_lines == frozenset({7, 8})
 
 
 def test_inspector_compares_type_comment_ast_structure(tmp_path: Path) -> None:

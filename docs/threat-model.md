@@ -96,18 +96,22 @@ The only executable exception is the integer default at
 and candidate ASTs without importing either tree, normalizes only that default,
 requires all remaining AST structure to be identical, and permits transitions
 only among `2000`, `5000`, `10000`, and `20000`. The immutable activation child
-then verifies exact untruncated and truncated head/tail/elision behavior below
-and above the selected limit. Only that host-classified source line is treated
-as covered; a second AST change, another changed file, a malformed tree, a
-boolean, or any other value remains rejected. Statically non-executable
-comment and prompt-body edits continue to pass only when the existing import,
-scripted-behavior, and rendering checks pass.
+then uses a probe-owned observation template to verify exact untruncated and
+truncated head/tail/elision behavior below, at, and above the selected limit.
+The probe-owned template prevents an editable observation-prompt body from
+becoming an accidental executable policy surface. Only the host-classified
+source line is treated as covered; a second AST change, another changed file, a
+malformed tree, a boolean, or any other value remains rejected. Statically
+non-executable comment and prompt-body edits continue to pass only when the
+existing import, scripted-behavior, and rendering checks pass.
 
 The host persists canonical validation evidence before development evaluation:
 policy version, changed paths, diff SHA-256, optional old/new knob values,
-semantic result, and solve-image digest. This deliberately narrow exception
-must not be described as general executable mutation or candidate coverage
-support.
+successful semantic result, and a non-null pinned solve-image digest. Database
+registration validates the exact typed evidence schema and binds its changed
+paths and diff digest to the already persisted proposal in the same transaction
+that advances the child to validated. This deliberately narrow exception must
+not be described as general executable mutation or candidate coverage support.
 
 ## Live acceptance evidence
 

@@ -91,6 +91,68 @@ def test_scripted_probe_verifies_exact_output_truncation_semantics(
     assert report["scripted_probe_ok"] is False
 
 
+def test_scripted_probe_verifies_output_below_the_selected_limit(
+    tmp_path: Path,
+) -> None:
+    organism = _organism_fixture(tmp_path)
+    runtime = organism / "runtime.py"
+    source = runtime.read_text(encoding="utf-8")
+    runtime.write_text(
+        source.replace(
+            "output = result.output",
+            (
+                'output = result.output + ("x" if len(result.output) == '
+                'config.max_output_chars - 1 else "")'
+            ),
+            1,
+        ),
+        encoding="utf-8",
+    )
+    stdout = io.StringIO()
+
+    returncode = run_activation_probe(
+        organism_path=organism / "agent.py",
+        prompt_paths=(),
+        stdout=stdout,
+        stderr=io.StringIO(),
+    )
+
+    assert returncode == 0
+    report = json.loads(stdout.getvalue())
+    assert report["imports_ok"] is True
+    assert report["scripted_probe_ok"] is False
+
+
+def test_renderable_observation_template_edit_remains_prompt_only(
+    tmp_path: Path,
+) -> None:
+    organism = _organism_fixture(tmp_path)
+    runtime = organism / "runtime.py"
+    source = runtime.read_text(encoding="utf-8")
+    runtime.write_text(
+        source.replace(
+            "<output>{{ output }}</output>",
+            "<observation>{{ output }}</observation>",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    stdout = io.StringIO()
+
+    returncode = run_activation_probe(
+        organism_path=organism / "agent.py",
+        prompt_paths=("runtime.py",),
+        stdout=stdout,
+        stderr=io.StringIO(),
+    )
+
+    assert returncode == 0
+    report = json.loads(stdout.getvalue())
+    assert report["imports_ok"] is True
+    assert report["scripted_probe_ok"] is True
+    assert report["rendered_prompt_paths"] == ["runtime.py"]
+
+
 def test_candidate_stdout_is_discarded_so_probe_emits_one_json_line(
     tmp_path: Path,
 ) -> None:

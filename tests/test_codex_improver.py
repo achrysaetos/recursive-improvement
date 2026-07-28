@@ -1,4 +1,5 @@
 import json
+import os
 import tomllib
 from pathlib import Path
 
@@ -174,6 +175,64 @@ def test_failed_rollout_probe_disables_paid_composition(
 
     with pytest.raises(RuntimeError, match="paid composition is disabled"):
         PythonCodexBackend().run(request)
+
+
+def test_sdk_eager_launch_cannot_inherit_host_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import openai_codex.api as sdk_api
+
+    class LaunchBoundaryReached(RuntimeError):
+        pass
+
+    observed_environment: dict[str, str] = {}
+
+    class CapturingCodexClient:
+        def __init__(self, config: object) -> None:
+            self.config = config
+
+        def start(self) -> None:
+            observed_environment.update(os.environ)
+
+        def initialize(self) -> object:
+            raise LaunchBoundaryReached
+
+        def close(self) -> None:
+            pass
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    request = CodexRunRequest(
+        workspace=workspace,
+        codex_home=codex_home,
+        model="gpt-exact-snapshot",
+        reasoning_effort="high",
+        prompt="Improve it.",
+        output_schema={"type": "object"},
+        api_key="sk-memory-only",
+        launch_environment={
+            "CODEX_HOME": str(codex_home),
+            "HOME": str(codex_home),
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+        rollout_token_limit=4_096,
+    )
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "inherited-sentinel-secret")
+    monkeypatch.setattr(
+        codex_improver,
+        "probe_codex_rollout_budget",
+        lambda _request: True,
+    )
+    monkeypatch.setattr(sdk_api, "CodexClient", CapturingCodexClient)
+
+    with pytest.raises(LaunchBoundaryReached):
+        PythonCodexBackend().run(request)
+
+    assert "AWS_SECRET_ACCESS_KEY" not in observed_environment
+    assert os.environ["AWS_SECRET_ACCESS_KEY"] == "inherited-sentinel-secret"
 
 
 def test_improver_uses_disposable_home_and_exact_model_settings(tmp_path: Path) -> None:

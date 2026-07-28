@@ -8,7 +8,7 @@ import stat
 import subprocess
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
@@ -77,6 +77,7 @@ class CodexImprover:
         reasoning_effort: ReasoningEffort,
         api_key: str,
         rollout_token_limit: int,
+        terminal_usage_handler: Callable[[TokenUsage], None] | None = None,
     ) -> ImprovementOutcome:
         if not api_key:
             raise ValueError("API key must be supplied by the trusted process")
@@ -114,6 +115,8 @@ class CodexImprover:
                 rollout_token_limit=rollout_token_limit,
             )
             result = self.backend.run(request)
+            if terminal_usage_handler is not None:
+                terminal_usage_handler(result.usage)
             proposal = MutationProposal.model_validate_json(result.final_response)
             if proposal.parent_id != parent_id:
                 raise ValueError(
@@ -146,8 +149,8 @@ class PythonCodexBackend:
             config_overrides=codex_sdk_config_overrides(request.rollout_token_limit),
         )
         effort = CodexReasoningEffort(request.reasoning_effort)
-        codex = Codex(config)
         with _temporary_process_environment(request.launch_environment):
+            codex = Codex(config)
             codex.__enter__()
         try:
             codex.login_api_key(request.api_key)

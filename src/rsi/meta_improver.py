@@ -52,6 +52,13 @@ class BudgetedImprover:
             raise SpendLimitReached(str(error)) from error
 
         self._ledger.mark_inflight(call_id=call_id)
+        terminal_usage_settled = False
+
+        def settle_terminal_usage(usage: TokenUsage) -> None:
+            nonlocal terminal_usage_settled
+            self._ledger.settle(call_id=call_id, usage=usage)
+            terminal_usage_settled = True
+
         try:
             outcome = self._improver.propose(
                 parent_id=parent_id,
@@ -62,6 +69,7 @@ class BudgetedImprover:
                 reasoning_effort=self._spec.meta_reasoning_effort,
                 api_key=self._api_key,
                 rollout_token_limit=self._spec.meta_rollout_tokens,
+                terminal_usage_handler=settle_terminal_usage,
             )
             if not isinstance(outcome.usage, TokenUsage):
                 raise RuntimeError("Codex completion has no exact token usage")
@@ -70,5 +78,6 @@ class BudgetedImprover:
             self._ledger.settle(call_id=call_id, usage=outcome.usage)
             return outcome.proposal
         except BaseException:
-            self._ledger.mark_uncertain(call_id=call_id)
+            if not terminal_usage_settled:
+                self._ledger.mark_uncertain(call_id=call_id)
             raise

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal
@@ -13,6 +14,7 @@ import pytest
 from pydantic import AnyHttpUrl
 
 from rsi.budget import BudgetConflict, TokenUsage
+from rsi.codex_improver import BackendResult, CodexImprover, CodexRunRequest
 from rsi.database import Database
 from rsi.evolution import SpendLimitReached
 from rsi.models import ExperimentSpec, MutationProposal, PricingSnapshot, ResourceLimits
@@ -139,6 +141,64 @@ class RecordingImprover:
         if isinstance(self.outcome, BaseException):
             raise self.outcome
         return self.outcome
+
+
+class TerminalBackend:
+    def __init__(self, final_response: str, usage: TokenUsage) -> None:
+        self.final_response = final_response
+        self.usage = usage
+
+    def run(self, request: CodexRunRequest) -> BackendResult:
+        return BackendResult(final_response=self.final_response, usage=self.usage)
+
+
+@pytest.mark.parametrize(
+    "final_response",
+    (
+        "not-json",
+        json.dumps({"parent_id": 9, "unified_diff": "nope"}),
+        json.dumps(
+            {
+                "parent_id": 10,
+                "hypothesis": "Truncate repeated output sooner.",
+                "expected_behavior": "Lower token use without changing task passes.",
+                "risks": ["A unique error could be hidden."],
+                "unified_diff": (
+                    "diff --git a/agent.py b/agent.py\n"
+                    "--- a/agent.py\n"
+                    "+++ b/agent.py\n"
+                    "@@ -1 +1 @@\n"
+                    "-VALUE = 1\n"
+                    "+VALUE = 2\n"
+                ),
+            }
+        ),
+    ),
+    ids=("malformed-json", "schema-invalid", "wrong-parent"),
+)
+def test_terminal_usage_settles_before_structured_response_failure(
+    tmp_path: Path,
+    final_response: str,
+) -> None:
+    ledger, _ = _ledger(tmp_path)
+    usage = TokenUsage(
+        input_tokens=800,
+        cached_input_tokens=600,
+        output_tokens=500,
+    )
+    codex = CodexImprover(
+        backend=TerminalBackend(final_response, usage),
+        homes_root=tmp_path / "homes",
+    )
+    improver = _budgeted_improver(ledger=ledger, improver=codex)
+
+    with pytest.raises(ValueError):
+        _propose(improver, tmp_path)
+
+    entry = ledger.entry("meta-call")
+    assert entry.status == "settled"
+    assert entry.usage == usage
+    assert entry.actual_usd == Decimal("0.0047")
 
 
 def test_reserves_frozen_envelope_before_backend_and_settles_terminal_usage(
